@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, cast
 from unittest import mock
 
@@ -36,6 +36,7 @@ from vidl.retag import (
     Status,
     Target,
     YoutubeSource,
+    backs_off,
     candidate_ids,
     clone,
     cookie_browser,
@@ -2252,13 +2253,17 @@ class TestSameAsNewDownloads(RetagTestCase):
 
 class TestYoutubeSource(unittest.TestCase):
     class FakeYdl:
-        def __init__(self, result: object) -> None:
+        def __init__(self, result: object, warnings: Sequence[str] = ()) -> None:
             self.result = result
+            self.warnings = list(warnings)  # given to the logger at each call
+            self.logger: Any = None
             self.calls: list[tuple[str, dict[str, object]]] = []
             self.closed = False
 
         def extract_info(self, url: str, **kwargs: object) -> object:
             self.calls.append((url, dict(kwargs)))
+            for warning in self.warnings:
+                self.logger.warning(warning)
             if isinstance(self.result, BaseException):
                 raise self.result
             return self.result
@@ -2267,26 +2272,83 @@ class TestYoutubeSource(unittest.TestCase):
             self.closed = True
 
     def source(
-        self, result: object, browser: str | None = None
+        self, result: object, browser: str | None = None, warnings: Sequence[str] = ()
     ) -> tuple[YoutubeSource, FakeYdl, dict[str, object]]:
-        ydl = self.FakeYdl(result)
+        ydl = self.FakeYdl(result, warnings)
         settings: dict[str, object] = {}
 
         def factory(options: dict[str, object]) -> object:
             settings.update(options)
+            ydl.logger = options["logger"]
             return ydl
 
         return YoutubeSource(browser, factory=factory), ydl, settings
 
     def test_a_video_is_extracted_without_downloading(self):
-        source, ydl, settings = self.source({"id": ID})
-        self.assertEqual(source.video(ID), {"id": ID})
+        source, ydl, settings = self.source({"id": ID, "title": "T"})
+        self.assertEqual(source.video(ID), {"id": ID, "title": "T"})
         ((url, kwargs),) = ydl.calls
         self.assertEqual(url, f"https://www.youtube.com/watch?v={ID}")
         self.assertEqual(kwargs, {"download": False, "process": False})
         self.assertTrue(settings["skip_download"])
         self.assertTrue(settings["quiet"])
         self.assertNotIn("cookiesfrombrowser", settings)
+        self.assertTrue(settings["ignore_no_formats_error"])
+
+    def test_an_age_restricted_video_gives_its_metadata(self):
+        info = {"id": ID, "title": "T", "age_limit": 18, "formats": []}
+        warning = (
+            f"[youtube] {ID}: Sign in to confirm your age. This video may be "
+            + "inappropriate for some users."
+        )
+        for text in (warning, "[youtube] Join this channel to get access"):
+            with self.subTest(text=text):
+                source, _, _ = self.source(info, warnings=[text])
+                self.assertEqual(source.video(ID), info)
+
+    def test_no_title_is_no_metadata(self):
+        empty = {"id": ID, "title": "", "formats": []}
+        source, _, _ = self.source(
+            empty,
+            warnings=[
+                f"[youtube] {ID}: Some formats have been skipped",
+                f"[youtube] {ID}: Private video. Sign in if you've been granted access",
+            ],
+        )
+        with self.assertRaises(SourceError) as caught:
+            source.video(ID)
+        self.assertIs(caught.exception.error.category, Error.Category.PRIVATE)
+        source, _, _ = self.source(
+            {"id": ID}, warnings=["[youtube] This video is unavailable"]
+        )
+        with self.assertRaises(SourceError) as caught:
+            source.video(ID)
+        self.assertIn("unavailable", caught.exception.error.summary)
+        source, _, _ = self.source({"id": ID})
+        with self.assertRaises(SourceError):
+            source.video(ID)
+
+    def test_a_bot_check_or_rate_limit_is_an_error_even_with_metadata(self):
+        for text in (
+            f"[youtube] {ID}: Sign in to confirm you’re not a bot.",
+            f"[youtube] {ID}: This content isn't available, try again later. "
+            + "The current session has been rate-limited by YouTube",
+        ):
+            with self.subTest(text=text):
+                source, _, _ = self.source({"id": ID, "title": "T"}, warnings=[text])
+                with self.assertRaises(SourceError) as caught:
+                    source.video(ID)
+                self.assertTrue(backs_off(caught.exception.error))
+
+    def test_the_warnings_of_a_former_video_do_not_count(self):
+        source, ydl, _ = self.source(
+            {"id": ID, "title": "T"},
+            warnings=[f"[youtube] {ID}: Sign in to confirm you’re not a bot."],
+        )
+        with self.assertRaises(SourceError):
+            source.video(ID)
+        ydl.warnings = []
+        self.assertEqual(source.video(ID)["title"], "T")
 
     def test_the_browser_cookies(self):
         _, _, settings = self.source({}, browser="firefox")

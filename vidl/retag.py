@@ -47,8 +47,10 @@ Speed and safety:
   restricts the requests (bot check, rate limit) or the network is down, the
   same request is asked again after a longer pause (1 minute, doubled each
   time, at most 10 minutes); once an answer comes the pause is the regular one
-  again. A video that is unavailable (often removed, or its channel taken
-  down) is skipped, and the next file is done.
+  again. A video that cannot be played (age restricted, members only ...)
+  is tagged with the metadata YouTube shows of it; only a video without any
+  (often removed, or its channel taken down) is skipped, and the next file
+  is done.
 """
 
 import argparse
@@ -451,26 +453,40 @@ class Source(Protocol):
 
 
 class _Quiet:
-    """yt-dlp's output is not wanted, the errors are returned as exceptions."""
+    """yt-dlp's output is not shown. The errors are returned as exceptions,
+    the warnings are kept: a video that cannot be played (age restricted,
+    members only, unavailable ...) is only a warning, see YoutubeSource."""
+
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
 
     def debug(self, _message: str) -> None: ...
 
     def info(self, _message: str) -> None: ...
 
-    def warning(self, _message: str) -> None: ...
+    def warning(self, message: str) -> None:
+        self.warnings.append(message)
 
-    def error(self, _message: str) -> None: ...
+    def error(self, message: str) -> None:
+        self.warnings.append(message)
 
 
 class YoutubeSource:
     """The information of YouTube videos from yt-dlp, as ViDL gets it before
-    a download (extracted without processing the formats)."""
+    a download (extracted without processing the formats).
+
+    Only the tags are wanted, not the video, so a video that cannot be played
+    (age restricted, members only, private ...) gives what YouTube shows of
+    it: yt-dlp's "no formats" error is a warning then. The video is only an
+    error when there is no metadata (no title, e.g. it was removed), or when
+    the warning is a bot check or rate limit, which is retried later."""
 
     def __init__(
         self,
         cookie_browser: str | None = None,
         factory: Callable[[dict[str, object]], object] | None = None,
     ) -> None:
+        self.__log = _Quiet()
         settings: dict[str, object] = {
             "quiet": True,
             "no_warnings": True,
@@ -478,7 +494,8 @@ class YoutubeSource:
             "color": "no_color",
             "skip_download": True,
             "ignoreerrors": False,
-            "logger": _Quiet(),
+            "logger": self.__log,
+            "ignore_no_formats_error": True,
             "retries": 3,
             # No sleep_interval_requests: yt-dlp would pause after each of the
             # several HTTP requests of one video (about 4 s), on top of the
@@ -494,7 +511,19 @@ class YoutubeSource:
             _ = cast("Callable[[], object]", getattr(self.__ydl, "close"))()  # noqa: B009
 
     def video(self, video_id: str) -> Mapping[str, object]:
-        return self.__extract(WATCH_URL + video_id, [video_id])
+        self.__log.warnings.clear()
+        info = self.__extract(WATCH_URL + video_id, [video_id])
+        problems = [Error(w, [video_id]) for w in self.__log.warnings]
+        for problem in problems:
+            if backs_off(problem):
+                raise SourceError(problem)
+        title = info.get("title")
+        if not isinstance(title, str) or not title.strip():
+            # The reason YouTube gave, rather than a warning about formats
+            known = [p for p in problems if p.category is not Error.Category.UNKNOWN]
+            reasons = known or problems or [Error("No metadata was returned")]
+            raise SourceError(reasons[-1])
+        return info
 
     def channel_description(self, info: Mapping[str, object]) -> str | None:
         url = info.get("channel_url")

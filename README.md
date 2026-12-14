@@ -149,8 +149,10 @@ counted in the summary and do not change the exit status.
   channel (`--no-channel-description` leaves it out). The run does not stop by itself: when YouTube
   restricts the requests (bot check, rate limit) or the network is down, the same request is asked
   again after a longer pause (1 minute, doubled each time, at most 10 minutes), and once answers come
-  again the pace is the regular one. Unlike the downloads, a video that is unavailable (often removed,
-  or its channel taken down) is skipped and the next file is done. Cookies
+  again the pace is the regular one. Only the tags are needed, not the video, so a video that cannot be
+  played (age restricted, members only, private ...) is tagged with what YouTube shows of it. Unlike
+  the downloads, a video with no metadata at all (often removed, or its channel taken down) is
+  skipped and the next file is done. Cookies
   come from `--cookies-from-browser` or `General.cookie_browser` of `--config` (default
   `config.ini` in the current folder, which is only read).
 - Symbolic links, hidden files and files that are no readable mp4 are skipped.

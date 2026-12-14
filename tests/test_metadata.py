@@ -18,6 +18,7 @@ from yt_dlp.postprocessor.ffmpeg import FFmpegMetadataPP
 
 from tests.helpers import IsolatedTestCase
 from vidl.config import Config
+from vidl.cover import COVER_FIELD
 from vidl.metadata import (
     HD_VIDEO_LEVELS,
     AtomPostProcessor,
@@ -413,33 +414,17 @@ class TestMetadataPostProcessor(IsolatedTestCase):
         )
         self.assertEqual(info["season_number"], 5)
 
-    def test_thumbnail_is_replaced(self):
+    def test_the_channel_cover_replaces_the_thumbnails(self):
         info = self.video_info()
         video_thumbnails = info["thumbnails"]
         info = self.run_pp(MetadataContext(thumbnail_url=AVATAR_UNCROPPED), info)
-        self.assertEqual(
-            info["thumbnails"],
-            [{"id": "channel", "url": AVATAR_UNCROPPED, "ext": "jpg"}],
-        )
+        # ChannelCoverPP writes the cover, yt-dlp gets no thumbnail to write,
+        # so the one of the video can never be the cover
+        self.assertEqual(info[COVER_FIELD], AVATAR_UNCROPPED)
+        self.assertEqual(info["thumbnails"], [])
         self.assertEqual(info["thumbnail"], AVATAR_UNCROPPED)
         # The list is replaced, not modified
         self.assertEqual(video_thumbnails, [{"id": "0", "url": VIDEO_THUMBNAIL}])
-
-    def test_thumbnail_extension(self):
-        cases = {
-            AVATAR: "jpg",
-            "https://img.example/cover.png": "png",
-            "https://img.example/cover.WEBP?x=1": "webp",
-            "https://img.example/cover.jpeg": "jpg",
-            "https://img.example/cover.php?id=1": "jpg",
-            "https://img.example/cover": "jpg",
-        }
-        for url, ext in cases.items():
-            with self.subTest(url=url):
-                info = self.run_pp(
-                    MetadataContext(thumbnail_url=url), self.video_info()
-                )
-                self.assertEqual(info["thumbnails"][0]["ext"], ext)
 
     def test_non_http_thumbnail_keeps_video_thumbnails(self):
         for url in ("ftp://img.example/a.jpg", "file:///tmp/a.jpg", "", "a.jpg"):
@@ -450,6 +435,7 @@ class TestMetadataPostProcessor(IsolatedTestCase):
                     info["thumbnails"], [{"id": "0", "url": VIDEO_THUMBNAIL}]
                 )
                 self.assertEqual(info["thumbnail"], VIDEO_THUMBNAIL)
+                self.assertNotIn(COVER_FIELD, info)
                 self.assertEqual(info["episode_number"], 1)
 
     def test_exceptions_are_reported_not_raised(self):
@@ -606,10 +592,8 @@ class TestYoutubeDLIntegration(IsolatedTestCase):
         self.assertNotIn("episode", seen)
         self.assertEqual(seen["series"], "Channel")
         self.assertEqual(seen["season_number"], 1)
-        self.assertEqual(
-            seen["thumbnails"],
-            [{"id": "channel", "url": AVATAR_UNCROPPED, "ext": "jpg"}],
-        )
+        self.assertEqual(seen["thumbnails"], [])
+        self.assertEqual(seen[COVER_FIELD], AVATAR_UNCROPPED)
         self.assertEqual(seen["thumbnail"], AVATAR_UNCROPPED)
         (download,) = result["requested_downloads"]
         self.assertEqual(download["episode_number"], 3)
@@ -669,19 +653,21 @@ class TestYoutubeDLIntegration(IsolatedTestCase):
         self.assertEqual(seen["thumbnails"][0]["url"], VIDEO_THUMBNAIL)
         self.assertEqual(seen["thumbnail"], VIDEO_THUMBNAIL)
 
-    def test_written_thumbnail_uses_the_channel_entry(self):
-        # An existing thumbnail file is reused (overwrites=False), so
-        # _write_thumbnails handles the entry without fetching anything
-        directory = os.path.join(self.home, "Channel", "2024-01")
-        os.makedirs(directory)
-        thumbnail = os.path.join(directory, "abc.jpg")
-        with open(thumbnail, "wb") as f:
-            _ = f.write(b"\xff\xd8\xff\xe0")
+    def test_no_thumbnail_is_downloaded_with_a_channel_cover(self):
+        asked: list[object] = []
+
+        def urlopen(_ydl: YoutubeDL, request: object) -> object:
+            asked.append(request)
+            raise AssertionError("no thumbnail is downloaded")
+
         context = MetadataContext(episode_number=1, thumbnail_url=AVATAR_UNCROPPED)
-        seen, _ = self.process(context, writethumbnail=True, overwrites=False)
-        (entry,) = seen["thumbnails"]
-        self.assertEqual(entry["id"], "channel")
-        self.assertEqual(entry["filepath"], thumbnail)
+        with mock.patch.object(YoutubeDL, "urlopen", urlopen):
+            seen, _ = self.process(context, writethumbnail=True)
+        self.assertEqual(asked, [])
+        self.assertEqual(seen["thumbnails"], [])
+        self.assertEqual(seen[COVER_FIELD], AVATAR_UNCROPPED)
+        written = [name for _, _, names in os.walk(self.home) for name in names]
+        self.assertEqual(written, [])  # no image
         self.assertEqual(self.logger.warnings, [])
 
 

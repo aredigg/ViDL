@@ -27,8 +27,8 @@ Speed and safety:
   tven and the file name hold different ids, the one with the duration of the
   file is preferred.
 - The new file (the copy before it replaces the file) is read back: every tag
-  must be as planned, all other tags (such as the cover) unchanged, and the
-  streams, checked with ffprobe, the same. The file must also not have changed
+  must be as planned, all other tags (such as an existing cover) unchanged,
+  and the audio and video streams, checked with ffprobe, the same. The file must also not have changed
   meanwhile.
 - Only the tags of new downloads are written. The episode number is that of the
   video in the uploads of its channel (the first video is 1, see
@@ -39,6 +39,12 @@ Speed and safety:
   resolution class (hdvd) if the height cannot be read. Tags are only removed when new
   downloads do not have them either: the comment, the encoder, and the
   explicit rating of a video that is not.
+- A file without a cover gets the channel cover, as new downloads do: the
+  avatar of the channel (the thumbnail of the video only when the channel has
+  none), downloaded once per run and retried when it fails (vidl/cover.py).
+  A cover that is there is kept. When the cover cannot be downloaded, the
+  rest is tagged with a warning, and the file is not current without one, so
+  the next run adds it.
 - Files that are already in the new format are left alone (without a request),
   so an interrupted run can be repeated. --force checks them anyway, and
   --force-small-episodes those whose episode number is below 256 or missing,
@@ -74,6 +80,7 @@ from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 from yt_dlp import YoutubeDL
 
 from .config import Config
+from .cover import CoverCache, CoverError
 from .episodes import (
     PLAYLIST,
     UPLOADS,
@@ -87,6 +94,7 @@ from .metadata import (
     FREEFORM_PREFIX,
     MetadataContext,
     atom_values,
+    channel_thumbnail,
     metadata_updates,
 )
 
@@ -330,12 +338,22 @@ def has_small_episode(tags: Mapping[str, object]) -> bool:
     return number is None or number < SMALL_EPISODE
 
 
+def has_cover(tags: Mapping[str, object]) -> bool:
+    covers = tags.get("covr")
+    return isinstance(covers, list) and any(
+        isinstance(c, MP4Cover) and len(bytes(c)) > 0
+        for c in cast("list[object]", covers)
+    )
+
+
 def is_current(tags: Mapping[str, object]) -> bool:
     """Whether the file has the tags of a new download: a video id in "tven",
     the type TV show, the freeform tags (also EPISODE_ORDER, which says that
     the episode number is counted as it is now), season 1 (the season of
     older files was kept, which may be wrong; a video with a season of its own
-    is checked again, which is harmless), and no encoder or comment."""
+    is checked again, which is harmless), a cover, and no encoder or
+    comment. A file without a cover is asked again, so a run that could not
+    download the cover is completed by the next one."""
     video = text_of(tags.get("tven"))
     if not video or not YOUTUBE_ID.fullmatch(video):
         return False
@@ -346,6 +364,8 @@ def is_current(tags: Mapping[str, object]) -> bool:
     for name in ("VIDEO_URL", "CHANNEL_ID", "UPLOAD_TIMESTAMP", "EPISODE_ORDER"):
         if FREEFORM_PREFIX + name not in tags:
             return False
+    if not has_cover(tags):
+        return False
     return not any(atom in tags for atom in (*ATOMS_REMOVED, "©cmt"))
 
 
@@ -431,6 +451,15 @@ def clone(source: str, target: str) -> None:
     _ = shutil.copy2(source, target)
 
 
+@dataclass(frozen=True)
+class ChannelInfo:
+    """What the page of a channel gives: its description and the URL of its
+    cover (the avatar, as for new downloads, see channel_thumbnail)."""
+
+    description: str | None = None
+    cover_url: str | None = None
+
+
 class SourceError(Exception):
     """YouTube had no usable answer, error says why."""
 
@@ -444,7 +473,13 @@ class Source(Protocol):
 
     def video(self, video_id: str) -> Mapping[str, object]: ...
 
-    def channel_description(self, info: Mapping[str, object]) -> str | None: ...
+    def channel(self, info: Mapping[str, object]) -> "ChannelInfo":
+        """The description and the cover of the channel of a video."""
+        ...
+
+    def image(self, url: str) -> bytes:
+        """The data of an image, e.g. the channel cover."""
+        ...
 
     def episodes(self, info: Mapping[str, object]) -> EpisodeIndex | None:
         """The numbering of the videos of the channel of a video, None when
@@ -525,14 +560,26 @@ class YoutubeSource:
             raise SourceError(reasons[-1])
         return info
 
-    def channel_description(self, info: Mapping[str, object]) -> str | None:
+    def channel(self, info: Mapping[str, object]) -> ChannelInfo:
         url = info.get("channel_url")
         if not isinstance(url, str) or not url.startswith("https://"):
-            return None
-        description = self.__extract(url, []).get("description")
+            return ChannelInfo()
+        page = self.__extract(url, [])
+        description = page.get("description")
         if isinstance(description, str):
-            return description.strip() or None
-        return None
+            description = description.strip() or None
+        else:
+            description = None
+        return ChannelInfo(description, channel_thumbnail(page))
+
+    def image(self, url: str) -> bytes:
+        urlopen = cast("Callable[[str], object]", getattr(self.__ydl, "urlopen"))  # noqa: B009
+        response = urlopen(url)
+        try:
+            return cast("Callable[[], bytes]", getattr(response, "read"))()  # noqa: B009
+        finally:
+            with suppress(Exception):
+                _ = cast("Callable[[], object]", getattr(response, "close"))()  # noqa: B009
 
     def episodes(self, info: Mapping[str, object]) -> EpisodeIndex | None:
         channel = info.get("channel_id")
@@ -665,7 +712,9 @@ class Retagger:
         self.__copy = copy
         self.__requests = 0  # the requests made so far
         self.__fetched = 0  # the files YouTube was asked about
-        self.__channels: dict[str, str | None] = {}
+        self.__channels: dict[str, ChannelInfo] = {}
+        # The covers by URL, downloaded once and retried, as for downloads
+        self.__covers = CoverCache(pause=pause)
         self.__indexes: dict[str, EpisodeIndex | None] = {}
         self.__listed: set[str] = set()
 
@@ -709,14 +758,16 @@ class Retagger:
         probe = self.__probe(path)
         info, warnings = self.__fetch(ids, length)
         episode, order = self.__episode(info, tags)
+        existing = text_of(tags.get("sdes"))
+        description = existing
+        if self.__channel_descriptions:
+            description = self.__channel(info).description or existing
         context = MetadataContext(
             episode_number=episode,
             episode_order=order,
             # The season is 1 unless the video has one, as for a download
             group=text_of(tags.get("©grp")),
-            channel_description=self.__channel_description(
-                info, text_of(tags.get("sdes"))
-            ),
+            channel_description=description,
         )
         video = dict(info)
         # The height of the file, not of the best format YouTube offers
@@ -726,6 +777,12 @@ class Retagger:
             video["height"] = probe.height
         video.update(metadata_updates(video, context))
         target = target_atoms(video)
+        if not has_cover(tags):
+            cover, problem = self.__cover(info)
+            if cover is not None:
+                target.values["covr"] = [cover]
+            elif problem is not None:
+                warnings = (*warnings, problem)
         changes = tuple(plan_changes(tags, target))
         if not changes:
             return Outcome(
@@ -879,24 +936,35 @@ class Retagger:
             self.__write(f"      {index.size} videos")
         return (number, index.order) if number is not None else keep
 
-    def __channel_description(
-        self, info: Mapping[str, object], existing: str | None
-    ) -> str | None:
-        """The description of the channel of the video, asked once for each
-        channel. The one in the file is kept when there is none."""
-        if not self.__channel_descriptions:
-            return existing
+    def __channel(self, info: Mapping[str, object]) -> ChannelInfo:
+        """The description and the cover of the channel of the video, asked
+        once for each channel. Nothing when the channel cannot be asked."""
         key = info.get("channel_id") or info.get("channel_url")
         if not isinstance(key, str) or not key:
-            return existing
+            return ChannelInfo()
         if key not in self.__channels:
             try:
-                self.__channels[key] = self.__ask(
-                    lambda: self.__source.channel_description(info)
-                )
+                self.__channels[key] = self.__ask(lambda: self.__source.channel(info))
             except SourceError:
-                self.__channels[key] = None
-        return self.__channels[key] or existing
+                self.__channels[key] = ChannelInfo()
+        return self.__channels[key]
+
+    def __cover(self, info: Mapping[str, object]) -> tuple[MP4Cover | None, str | None]:
+        """The channel cover for a file that has none, as new downloads get
+        it: the channel avatar, or the thumbnail of the video only when the
+        channel has no avatar. Each image is downloaded once and retried when
+        it fails (CoverCache). Without a cover the second value says why, and
+        the file stays without one, so the next run tries again."""
+        url = self.__channel(info).cover_url or video_thumbnail(info)
+        if url is None:
+            return None, "no cover was found for the channel"
+        try:
+            cover = self.__covers.get(
+                url, self.__source.image, report=lambda m: self.__write(f"      {m}")
+            )
+        except CoverError as e:
+            return None, f"the cover could not be downloaded ({e})"
+        return cover, None
 
     def __rewrite(
         self,
@@ -1006,7 +1074,8 @@ class Retagger:
             raise RuntimeError("the duration changed")
         if probe is not None:
             after = self.__probe(path)
-            if after is None or after.streams != probe.streams:
+            # A cover added is a stream for ffprobe, the media must be the same
+            if after is None or _media(after) != _media(probe):
                 raise RuntimeError("the streams of the new file differ")
 
     def __report(self, number: int, total: int, folder: str, outcome: Outcome) -> None:
@@ -1042,6 +1111,45 @@ def _interrupt_after() -> Generator[None]:
         _ = signal.signal(signal.SIGINT, previous)
         if received:
             raise KeyboardInterrupt
+
+
+def _media(probe: Probe) -> tuple[tuple[str, str, int, float | None], ...]:
+    """The streams that are no cover (attached picture)."""
+    return tuple(stream for stream in probe.streams if not stream[2])
+
+
+def video_thumbnail(info: Mapping[str, object]) -> str | None:
+    """The URL of the best thumbnail of a video (unprocessed info): the one
+    with the highest preference, then the largest."""
+    best: tuple[tuple[float, int], str] | None = None
+    thumbnails = info.get("thumbnails")
+    for item in (
+        cast("list[object]", thumbnails) if isinstance(thumbnails, list) else []
+    ):
+        if not isinstance(item, Mapping):
+            continue
+        thumbnail = cast("Mapping[str, object]", item)
+        url = thumbnail.get("url")
+        if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+            continue
+        preference = thumbnail.get("preference")
+        width, height = thumbnail.get("width"), thumbnail.get("height")
+        key = (
+            float(preference)
+            if isinstance(preference, (int, float)) and not isinstance(preference, bool)
+            else -1.0,
+            width * height if isinstance(width, int) and isinstance(height, int) else 0,
+        )
+        if best is None or key >= best[0]:  # the later of equals, as yt-dlp
+            best = (key, url)
+    if best is not None:
+        return best[1]
+    url = info.get("thumbnail")
+    return (
+        url
+        if isinstance(url, str) and url.startswith(("https://", "http://"))
+        else None
+    )
 
 
 def _tags(mp4: MP4) -> dict[str, object]:
@@ -1164,7 +1272,8 @@ def parser() -> argparse.ArgumentParser:
     _ = result.add_argument(
         "--no-channel-description",
         action="store_true",
-        help="do not ask for the channel description (sdes), one request per channel",
+        help="keep the channel description (sdes) in the files; the channel is "
+        + "still asked for its cover when a file has none",
     )
     _ = result.add_argument(
         "--config",

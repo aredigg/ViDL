@@ -19,6 +19,7 @@ from yt_dlp import YoutubeDL
 
 from tests.helpers import IsolatedTestCase
 from vidl import retag
+from vidl.cover import COVER_FIELD, ChannelCoverPP, CoverCache
 from vidl.episodes import PLAYLIST, UPLOADS, EpisodeIndex
 from vidl.error import Error
 from vidl.metadata import (
@@ -30,6 +31,7 @@ from vidl.metadata import (
 from vidl.retag import (
     Arguments,
     Change,
+    ChannelInfo,
     Probe,
     Retagger,
     SourceError,
@@ -48,6 +50,7 @@ from vidl.retag import (
     plan_changes,
     probe_file,
     target_atoms,
+    video_thumbnail,
 )
 
 FFMPEG = shutil.which("ffmpeg")
@@ -174,16 +177,23 @@ def youtube_info(video_id: str = ID, **extra: object) -> dict[str, object]:
 
 
 class FakeSource:
-    """Stands in for YouTube: the info by video id, the descriptions by channel."""
+    """Stands in for YouTube: the info by video id, the descriptions and
+    covers by channel, the images by URL."""
 
     def __init__(
         self,
         videos: Mapping[str, object] | None = None,
         channels: Mapping[str, object] | None = None,
         uploads: Mapping[str, object] | None = None,
+        covers: Mapping[str, str | None] | None = None,
+        images: Mapping[str, object] | None = None,
     ) -> None:
         self.videos = dict(videos or {})
         self.channels = dict(channels or {"UC123": "About the channel"})
+        self.covers = dict(covers if covers is not None else {"UC123": COVER_URL})
+        # Per URL the image, an exception, or a list of answers in turn
+        self.images: dict[str, object] = dict(images or {})
+        self.image_requests: list[str] = []
         # Per channel the ids newest first, or an exception, or None: no list
         if uploads is None:
             # The videos given are of the channel too: newer than those above
@@ -223,16 +233,30 @@ class FakeSource:
             raise value
         return cast("Mapping[str, object]", value)
 
-    def channel_description(self, info: Mapping[str, object]) -> str | None:
+    def channel(self, info: Mapping[str, object]) -> ChannelInfo:
         key = str(info.get("channel_id"))
         self.channel_requests.append(key)
         value = self.channels.get(key)
         if isinstance(value, BaseException):
             raise value
-        return cast("str | None", value)
+        return ChannelInfo(cast("str | None", value), self.covers.get(key))
+
+    def image(self, url: str) -> bytes:
+        self.image_requests.append(url)
+        value = self.images.get(url, COVER_JPEG)
+        if isinstance(value, list):  # the answers in turn, the last stays
+            answers = cast("list[object]", value)
+            value = answers.pop(0) if len(answers) > 1 else answers[0]
+        if isinstance(value, BaseException):
+            raise value
+        return cast("bytes", value)
 
     def close(self) -> None:
         self.closed = True
+
+
+COVER_URL = "https://yt3.googleusercontent.com/ytc/avatar=s0"
+COVER_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 64
 
 
 def failure(text: str) -> SourceError:
@@ -452,6 +476,7 @@ class TestIsCurrent(unittest.TestCase):
             PREFIX + "CHANNEL_ID": [MP4FreeForm(b"c")],
             PREFIX + "UPLOAD_TIMESTAMP": [MP4FreeForm(b"t")],
             PREFIX + "EPISODE_ORDER": [MP4FreeForm(b"uploads")],
+            "covr": [MP4Cover(COVER_JPEG)],
         }
 
     def test_current(self):
@@ -480,6 +505,11 @@ class TestIsCurrent(unittest.TestCase):
             with self.subTest(season=season):
                 tags = {**self.current(), "tvsn": season}
                 self.assertFalse(is_current(tags))
+
+    def test_an_empty_cover_is_no_cover(self):
+        for covers in ([], [MP4Cover(b"")], ["x"]):
+            with self.subTest(covers=covers):
+                self.assertFalse(is_current({**self.current(), "covr": covers}))
 
     def test_season_one_is_current(self):
         self.assertTrue(is_current({**self.current(), "tvsn": ["1"]}))
@@ -2094,11 +2124,11 @@ class TestRun(RetagTestCase):
         limited = failure("HTTP Error 429: Too Many Requests")
 
         class Once(FakeSource):
-            def channel_description(self, info: Mapping[str, object]) -> str | None:
+            def channel(self, info: Mapping[str, object]) -> ChannelInfo:
                 if not self.channel_requests:
                     self.channel_requests.append("failed")
                     raise limited
-                return super().channel_description(info)
+                return super().channel(info)
 
         source = Once({ID: youtube_info(ID)})
         _ = self.retagger(source).run(self.folder)
@@ -2138,6 +2168,182 @@ class TestRun(RetagTestCase):
 
 
 @needs_ffmpeg
+class TestCover(RetagTestCase):
+    """A file without a cover gets the channel cover, as a new download."""
+
+    def coverless(self, name: str = f"{ID}.mp4", **extra: Any) -> str:
+        path = old_file(self.path(name), extra=extra or None)
+        mp4 = MP4(path)
+        assert mp4.tags is not None
+        del mp4.tags["covr"]
+        mp4.save()
+        return path
+
+    def cover_of(self, path: str) -> bytes | None:
+        covers = tags_of(path).get("covr")
+        return bytes(covers[0]) if covers else None
+
+    def test_a_file_without_a_cover_gets_the_channel_cover(self):
+        path = self.coverless()
+        source = FakeSource({ID: youtube_info()})
+        outcome = self.retagger(source).process(path)
+        self.assertEqual(outcome.status, Status.UPDATED, outcome.message)
+        self.assertEqual(self.cover_of(path), COVER_JPEG)
+        self.assertEqual(tags_of(path)["covr"][0].imageformat, MP4Cover.FORMAT_JPEG)
+        self.assertEqual(source.image_requests, [COVER_URL])
+        self.assertIn("covr", [change.atom for change in outcome.changes])
+        self.assertEqual(outcome.warnings, ())
+        self.assertTrue(is_current(tags_of(path)))
+
+    def test_the_cover_is_downloaded_once_for_the_channel(self):
+        self.coverless(f"{ID}.mp4")
+        self.coverless(f"{OTHER}.mp4")
+        source = FakeSource({ID: youtube_info(ID), OTHER: youtube_info(OTHER)})
+        summary = self.retagger(source).run(self.folder)
+        self.assertEqual(summary.counts[Status.UPDATED], 2)
+        self.assertEqual(source.image_requests, [COVER_URL])
+        self.assertEqual(source.channel_requests, ["UC123"])
+        for video_id in (ID, OTHER):
+            self.assertEqual(self.cover_of(self.path(f"{video_id}.mp4")), COVER_JPEG)
+
+    def test_an_existing_cover_is_kept(self):
+        path = old_file(self.path())
+        before = self.cover_of(path)
+        source = FakeSource({ID: youtube_info()})
+        _ = self.retagger(source).process(path)
+        self.assertEqual(self.cover_of(path), before)
+        self.assertEqual(source.image_requests, [])
+
+    def test_a_current_file_without_a_cover_is_done_again(self):
+        path = self.coverless()
+        _ = self.retagger(FakeSource({ID: youtube_info()}, covers={})).process(path)
+        self.assertIsNone(self.cover_of(path))
+        self.assertFalse(is_current(tags_of(path)))  # all but the cover
+        source = FakeSource({ID: youtube_info()})
+        outcome = self.retagger(source).process(path)
+        self.assertEqual(outcome.status, Status.UPDATED)
+        self.assertEqual([c.atom for c in outcome.changes], ["covr"])
+        self.assertEqual(self.cover_of(path), COVER_JPEG)
+
+    def test_a_failed_download_is_retried(self):
+        path = self.coverless()
+        reset = ConnectionResetError(54, "Connection reset by peer")
+        source = FakeSource(
+            {ID: youtube_info()}, images={COVER_URL: [reset, reset, COVER_JPEG]}
+        )
+        outcome = self.retagger(source).process(path)
+        self.assertEqual(self.cover_of(path), COVER_JPEG)
+        self.assertEqual(source.image_requests, [COVER_URL] * 3)
+        self.assertEqual(outcome.warnings, ())
+        self.assertTrue(any("trying again" in line for line in self.output))
+
+    def test_without_the_cover_the_rest_is_tagged_and_a_rerun_adds_it(self):
+        path = self.coverless()
+        reset = ConnectionResetError(54, "Connection reset by peer")
+        failing = FakeSource({ID: youtube_info()}, images={COVER_URL: reset})
+        outcome = self.retagger(failing).process(path)
+        self.assertEqual(outcome.status, Status.UPDATED)
+        self.assertIsNone(self.cover_of(path))
+        self.assertEqual(texts(path)["tven"], (ID,))
+        (warning,) = outcome.warnings
+        self.assertIn("cover could not be downloaded", warning)
+        # Never another image instead
+        self.assertEqual(set(failing.image_requests), {COVER_URL})
+        # The next run asks again, as the file is not current without it
+        source = FakeSource({ID: youtube_info()})
+        summary = self.retagger(source).run(self.folder)
+        self.assertEqual(summary.counts[Status.UPDATED], 1)
+        self.assertEqual(self.cover_of(path), COVER_JPEG)
+
+    def test_a_channel_without_an_avatar_gets_the_video_thumbnail(self):
+        path = self.coverless()
+        thumbnail = "https://i.ytimg.com/vi/x/maxresdefault.jpg"
+        info = youtube_info()
+        info["thumbnails"] = [
+            {"url": "https://i.ytimg.com/vi/x/default.jpg", "preference": -10},
+            {"url": thumbnail, "preference": 0, "width": 1280, "height": 720},
+        ]
+        source = FakeSource({ID: info}, covers={"UC123": None})
+        _ = self.retagger(source).process(path)
+        self.assertEqual(source.image_requests, [thumbnail])
+        self.assertEqual(self.cover_of(path), COVER_JPEG)
+
+    def test_no_cover_at_all_is_a_warning(self):
+        path = self.coverless()
+        info = youtube_info()
+        info.pop("thumbnails", None)
+        info.pop("thumbnail", None)
+        source = FakeSource({ID: info}, covers={})
+        outcome = self.retagger(source).process(path)
+        self.assertEqual(outcome.warnings, ("no cover was found for the channel",))
+        self.assertEqual(source.image_requests, [])
+
+    def test_the_cover_without_channel_descriptions(self):
+        path = self.coverless(sdes=["Old about"])
+        source = FakeSource({ID: youtube_info()})
+        _ = self.retagger(source, channel_descriptions=False).process(path)
+        self.assertEqual(self.cover_of(path), COVER_JPEG)
+        self.assertEqual(texts(path)["sdes"], ("Old about",))
+
+    def test_a_dry_run_shows_the_cover(self):
+        path = self.coverless()
+        source = FakeSource({ID: youtube_info()})
+        outcome = self.retagger(source, dry_run=True).process(path)
+        self.assertEqual(outcome.status, Status.WOULD_UPDATE)
+        self.assertIn("covr", [c.atom for c in outcome.changes])
+        self.assertIsNone(self.cover_of(path))
+
+    def test_safe_copies_get_the_cover_and_pass_the_checks(self):
+        path = self.coverless()
+        source = FakeSource({ID: youtube_info()})
+        outcome = self.retagger(source, safe=True).process(path)
+        self.assertEqual(outcome.status, Status.UPDATED, outcome.message)
+        self.assertEqual(self.cover_of(path), COVER_JPEG)
+
+    def test_the_streams_are_checked_with_a_real_probe(self):
+        path = self.coverless()
+        source = FakeSource({ID: youtube_info()})
+        outcome = self.retagger(source, probe=probe_file).process(path)
+        self.assertEqual(outcome.status, Status.UPDATED, outcome.message)
+        self.assertEqual(self.cover_of(path), COVER_JPEG)
+
+
+class TestVideoThumbnail(unittest.TestCase):
+    def test_the_best(self):
+        info = {
+            "thumbnails": [
+                {
+                    "url": "https://a/1.jpg",
+                    "preference": -5,
+                    "width": 9000,
+                    "height": 9000,
+                },
+                {"url": "https://a/2.jpg", "preference": 0, "width": 120, "height": 90},
+                {
+                    "url": "https://a/3.jpg",
+                    "preference": 0,
+                    "width": 1280,
+                    "height": 720,
+                },
+                {"url": "ftp://a/4.jpg", "preference": 9},
+                "odd",
+            ]
+        }
+        self.assertEqual(video_thumbnail(info), "https://a/3.jpg")
+
+    def test_the_later_of_equals_and_the_single_thumbnail(self):
+        self.assertEqual(
+            video_thumbnail(
+                {"thumbnails": [{"url": "https://a/1"}, {"url": "https://a/2"}]}
+            ),
+            "https://a/2",
+        )
+        self.assertEqual(video_thumbnail({"thumbnail": "https://a/t"}), "https://a/t")
+        self.assertIsNone(video_thumbnail({}))
+        self.assertIsNone(video_thumbnail({"thumbnail": "x.jpg"}))
+
+
+@needs_ffmpeg
 class TestSameAsNewDownloads(RetagTestCase):
     """The tags of a retagged file are those of a new download: the video goes
     through the real post-processors of a download (ffmpeg and mutagen) on one
@@ -2150,10 +2356,16 @@ class TestSameAsNewDownloads(RetagTestCase):
         video = dict(info)
         video.update(filepath=path, ext="mp4", __real_download=True)
         video.update(metadata_updates(video, context))
+        video[COVER_FIELD] = COVER_URL  # the channel cover, as the video stage sets it
         ydl = YoutubeDL({"quiet": True, "logger": mock.Mock()})
         self.addCleanup(ydl.close)
         _ = cast(Any, new_file_metadata_pp(ydl)).run(video)
         _ = cast(Any, new_file_atom_pp(ydl)).run(video)
+        cover_pp = ChannelCoverPP(ydl, cache=CoverCache())
+        with mock.patch.object(
+            YoutubeDL, "urlopen", lambda _ydl, _url: io.BytesIO(COVER_JPEG)
+        ):
+            _ = cast(Any, cover_pp).run(video)
         return texts(path)
 
     def retag_tags(
@@ -2372,7 +2584,7 @@ class TestYoutubeSource(unittest.TestCase):
     def test_the_channel_description(self):
         source, ydl, _ = self.source({"description": "  About \n"})
         info = {"channel_url": "https://www.youtube.com/channel/UC123"}
-        self.assertEqual(source.channel_description(info), "About")
+        self.assertEqual(source.channel(info).description, "About")
         self.assertEqual(ydl.calls[0][0], "https://www.youtube.com/channel/UC123")
         self.assertEqual(ydl.calls[0][1], {"download": False, "process": False})
 
@@ -2385,9 +2597,9 @@ class TestYoutubeSource(unittest.TestCase):
         ):
             with self.subTest(result=result):
                 source, _, _ = self.source(result)
-                self.assertIsNone(
-                    source.channel_description({"channel_url": "https://x/c"})
-                )
+                channel = source.channel({"channel_url": "https://x/c"})
+                self.assertIsNone(channel.description)
+                self.assertIsNone(channel.cover_url)
 
     def test_no_request_without_a_channel_url(self):
         for info in (
@@ -2398,8 +2610,48 @@ class TestYoutubeSource(unittest.TestCase):
         ):
             with self.subTest(info=info):
                 source, ydl, _ = self.source({"description": "x"})
-                self.assertIsNone(source.channel_description(info))
+                self.assertEqual(source.channel(info), ChannelInfo())
                 self.assertEqual(ydl.calls, [])
+
+    def test_the_channel_cover_is_the_avatar(self):
+        avatar = "https://yt3.googleusercontent.com/ytc/a=s0"
+        page = {
+            "description": "About",
+            "thumbnails": [
+                {"url": "https://yt3.googleusercontent.com/ytc/a=s900", "width": 900},
+                {"id": "avatar_uncropped", "url": avatar},
+                {
+                    "id": "banner_uncropped",
+                    "url": "https://yt3.googleusercontent.com/b",
+                },
+            ],
+        }
+        source, _, _ = self.source(page)
+        info = {"channel_url": "https://www.youtube.com/channel/UC123"}
+        self.assertEqual(source.channel(info), ChannelInfo("About", avatar))
+
+    def test_an_image_is_read_through_yt_dlp(self):
+        source, ydl, _ = self.source({})
+
+        class Response:
+            closed = False
+
+            def read(self) -> bytes:
+                return b"image"
+
+            def close(self) -> None:
+                Response.closed = True
+
+        asked: list[str] = []
+
+        def urlopen(url: str) -> Response:
+            asked.append(url)
+            return Response()
+
+        ydl.urlopen = urlopen  # pyright: ignore[reportAttributeAccessIssue]
+        self.assertEqual(source.image("https://img/a"), b"image")
+        self.assertEqual(asked, ["https://img/a"])
+        self.assertTrue(Response.closed)
 
     def test_close(self):
         source, ydl, _ = self.source({})

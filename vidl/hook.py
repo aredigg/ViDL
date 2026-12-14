@@ -21,6 +21,7 @@ class Hook:
         THUMBNAIL = "EmbedThumbnail"
         SUBTITLES = "EmbedSubtitle"
         ATOMS = "Atoms"
+        COVER = "ChannelCover"
 
         @staticmethod
         def process(state: str) -> str:
@@ -33,6 +34,7 @@ class Hook:
                 Hook.State.THUMBNAIL.value: "Thumbnail",
                 Hook.State.SUBTITLES.value: "Subtitles",
                 Hook.State.ATOMS.value: "Tags",
+                Hook.State.COVER.value: "Cover",
             }
             return processes.get(state) or state
 

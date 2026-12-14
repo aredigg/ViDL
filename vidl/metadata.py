@@ -6,15 +6,10 @@ each video is downloaded. Facts relied upon (yt-dlp 2026.08.19):
 
 - The "video" stage runs in YoutubeDL.process_info (pre_process(info, "video"))
   after _match_entry (archived/filtered videos never get here) and before
-  _write_thumbnails, so a replaced thumbnail list is what gets written to disk.
-  process_video_result has already run _sanitize_thumbnails at that point, so
-  the dicts set here are used as is: "id" must be present (_write_thumbnails
-  formats t["id"] directly), "url" must be absolute, "preference" is not needed.
-- _write_thumbnails names the file t.get("ext") or determine_ext(url, "jpg").
-  Avatar URLs (https://yt3.googleusercontent.com/...=s0) have no extension, so
-  that is "jpg" anyway; "ext" is set explicitly so odd URLs (e.g. ".php") never
-  name the file, and EmbedThumbnailPP checks the real content: a webp labelled
-  .jpg is renamed by fixup_webp and converted to png (ffmpeg) before embedding.
+  _write_thumbnails. With a channel cover the thumbnail list is emptied there,
+  so yt-dlp downloads and embeds no thumbnail (_write_thumbnails gives up on a
+  failed download with only a warning, which left files without a cover), and
+  ChannelCoverPP (vidl/cover.py) writes the cover, downloaded once per run.
 - FFmpegMetadataPP maps series -> show and album (unless album is set),
   season_number -> season_number, episode (or episode_id) -> episode_id and
   episode_number -> episode_sort. In mp4 those are the tvsh, ©alb, tvsn, tven
@@ -73,16 +68,14 @@ from yt_dlp.postprocessor.ffmpeg import (  # pyright: ignore[reportMissingTypeSt
 from yt_dlp.postprocessor.ffmpeg import (  # pyright: ignore[reportMissingTypeStubs]
     FFmpegMetadataPP as UntypedFFmpegMetadataPP,
 )
-from yt_dlp.utils import determine_ext
 from yt_dlp.YoutubeDL import YoutubeDL
+
+from .cover import COVER_FIELD, ChannelCoverPP
 
 # These modules have no type stubs
 EmbedThumbnailPP = cast(type[PostProcessor], UntypedEmbedThumbnailPP)
 FFmpegEmbedSubtitlePP = cast(type[PostProcessor], UntypedFFmpegEmbedSubtitlePP)
 FFmpegMetadataPP = cast(type[PostProcessor], UntypedFFmpegMetadataPP)
-
-# The thumbnail formats yt-dlp knows (MEDIA_EXTENSIONS.thumbnails)
-THUMBNAIL_EXTENSIONS: tuple[str, ...] = ("jpg", "png", "webp")
 
 # The atom "stik" (media_type) value of a TV show
 MEDIA_TYPE_TV_SHOW = "10"
@@ -419,9 +412,11 @@ def metadata_updates(
     }
     updates.update({key: tag for key, tag in tags.items() if tag is not None})
     if url := _http_url(context.thumbnail_url):
-        updates["thumbnails"] = [
-            {"id": "channel", "url": url, "ext": _thumbnail_ext(url)}
-        ]
+        # The channel cover is downloaded once per run and written by
+        # ChannelCoverPP (vidl/cover.py), so yt-dlp gets no thumbnail to
+        # download or embed: the one of the video is never the cover
+        updates[COVER_FIELD] = url
+        updates["thumbnails"] = []
         updates["thumbnail"] = url
     return updates
 
@@ -635,6 +630,15 @@ def new_file_embed_thumbnail_pp(downloader: YoutubeDL) -> PostProcessor:
     return factory(downloader, already_have_thumbnail=False)
 
 
+class NewFileChannelCoverPP(ChannelCoverPP):
+    """ChannelCoverPP for new downloads only."""
+
+
+def new_file_channel_cover_pp(downloader: YoutubeDL) -> PostProcessor:
+    factory = cast(Callable[..., PostProcessor], NewFileChannelCoverPP)
+    return factory(downloader)
+
+
 def new_file_atom_pp(downloader: YoutubeDL) -> PostProcessor:
     factory = cast(Callable[..., PostProcessor], NewFileAtomPP)
     return factory(downloader)
@@ -716,6 +720,9 @@ NewFileAtomPP.run = _guard(  # pyright: ignore[reportAttributeAccessIssue]
 NewFileEmbedSubtitlePP.run = _guard(  # pyright: ignore[reportAttributeAccessIssue]
     cast(RunFunction, FFmpegEmbedSubtitlePP.run), _temporary_subtitles
 )
+NewFileChannelCoverPP.run = _guard(  # pyright: ignore[reportAttributeAccessIssue]
+    cast(RunFunction, ChannelCoverPP.run)
+)
 NewFileEmbedThumbnailPP.run = _guard(  # pyright: ignore[reportAttributeAccessIssue]
     cast(RunFunction, EmbedThumbnailPP.run), _temporary_thumbnails
 )
@@ -791,11 +798,3 @@ def _http_url(value: object) -> str | None:
     except ValueError:
         return None
     return url
-
-
-def _thumbnail_ext(url: str) -> str:
-    """The extension yt-dlp would derive, limited to image formats."""
-    ext = determine_ext(url, "jpg").lower()
-    if ext == "jpeg":
-        ext = "jpg"
-    return ext if ext in THUMBNAIL_EXTENSIONS else "jpg"

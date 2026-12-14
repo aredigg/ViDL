@@ -133,9 +133,12 @@ counted in the summary and do not change the exit status.
   the number in the file is kept. A number that was counted over a playlist is kept as well.
 - The season (`tvsn`) is set as for a new download: 1, unless YouTube gives the video a season of
   its own. A season in the file is replaced, also in files that otherwise have the new format.
-- The grouping (`©grp`), the cover and everything else that cannot be derived from a single video
-  are kept. The resolution class (`hdvd`) is that of the file, read with `ffprobe`.
-- Files that already have the new format, with the episode numbered as described, are skipped
+- A file without a cover gets the channel cover, as new downloads do: the channel avatar (the
+  video thumbnail only when the channel has no avatar), downloaded once per run and retried when it
+  fails. A cover that is there is kept. When the cover cannot be downloaded, the other tags are
+  still written with a warning, and as a file without a cover is not current, the next run adds it.
+- The grouping (`©grp`) and everything else that cannot be derived from a single video are kept. The resolution class (`hdvd`) is that of the file, read with `ffprobe`.
+- Files that already have the new format, with the episode numbered as described and a cover, are skipped
   without a request, so an interrupted run can be repeated. `--force` checks them again. Files
   from earlier versions of ViDL, whose numbers were counted in another way, have no
   `EPISODE_ORDER` and are therefore done again.
@@ -145,8 +148,8 @@ counted in the summary and do not change the exit status.
   only. A number from 256 up cannot be a cut one, so those files are skipped without a request.
   Only the files that are wrong are changed.
 - YouTube is asked slowly: requests start at least `--sleep` seconds (default 3) apart. The time a
-  request and the work on a file take counts, so only what is left of the interval is waited. The channel description is fetched once per
-  channel (`--no-channel-description` leaves it out). The run does not stop by itself: when YouTube
+  request and the work on a file take counts, so only what is left of the interval is waited. The channel page (description and cover) is
+  fetched once per channel (`--no-channel-description` keeps the description in the files). The run does not stop by itself: when YouTube
   restricts the requests (bot check, rate limit) or the network is down, the same request is asked
   again after a longer pause (1 minute, doubled each time, at most 10 minutes), and once answers come
   again the pace is the regular one. Only the tags are needed, not the video, so a video that cannot be
@@ -238,7 +241,7 @@ on exit.
 | `sleep_interval`     | `120`   | Seconds. Minimum pause after each download |
 | `post_sleep_cutoff`  | `60`    | Minutes. The pause after a download lasts as long as the download did, but never longer than this |
 | `metadata`           | `True`  | Write metadata to new downloads, see below |
-| `thumbnail`          | `"channel"` | Cover image embedded in new downloads: `"channel"` for the channel avatar (the video thumbnail when there is none), `"video"` for the video thumbnail, `None` for none |
+| `thumbnail`          | `"channel"` | Cover image embedded in new downloads: `"channel"` for the channel avatar, downloaded once per run and retried when it fails (the video thumbnail only when the channel has no avatar), `"video"` for the video thumbnail, `None` for none |
 | `maximum_size`       | `0`     | GB. A video larger than this is recorded in the archive and skipped, as is done with vertical videos. `0` disables. Videos of unknown size are never skipped |
 | `exclusive_size`     | `10`    | GB. A download of at least this size runs alone: the downloads running in other slots finish first, and no others start until it is done. `0` disables |
 

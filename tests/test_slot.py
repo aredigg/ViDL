@@ -17,6 +17,7 @@ from vidl.message import ErrorMessage, InfoMessage, InitMessage, Message
 from vidl.metadata import (
     MetadataPostProcessor,
     NewFileAtomPP,
+    NewFileChannelCoverPP,
     NewFileEmbedSubtitlePP,
     NewFileEmbedThumbnailPP,
     NewFileMetadataPP,
@@ -205,7 +206,8 @@ class TestSlot(IsolatedTestCase):
         processor = FakeYoutubeDL.instances[0]
         kinds = [(type(pp), when) for pp, when in processor.post_processors]
         # Embedding subtitles remuxes the file, so it comes before the tags, and
-        # the thumbnail is embedded last
+        # the covers are written last: the thumbnail of the video when the
+        # channel has no cover, else the channel cover
         self.assertEqual(
             kinds,
             [
@@ -215,6 +217,7 @@ class TestSlot(IsolatedTestCase):
                 (NewFileMetadataPP, "post_process"),
                 (NewFileAtomPP, "post_process"),
                 (NewFileEmbedThumbnailPP, "post_process"),
+                (NewFileChannelCoverPP, "post_process"),
             ],
         )
         self.assertTrue(processor.settings["writethumbnail"])
@@ -229,7 +232,13 @@ class TestSlot(IsolatedTestCase):
             (
                 False,
                 "channel",
-                [MetadataPostProcessor, Preflight, subtitles, NewFileEmbedThumbnailPP],
+                [
+                    MetadataPostProcessor,
+                    Preflight,
+                    subtitles,
+                    NewFileEmbedThumbnailPP,
+                    NewFileChannelCoverPP,
+                ],
                 True,
             ),
             (

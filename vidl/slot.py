@@ -19,6 +19,7 @@ from .message import ErrorMessage, InfoMessage, InitMessage, Message
 from .metadata import (
     MetadataPostProcessor,
     new_file_atom_pp,
+    new_file_channel_cover_pp,
     new_file_embed_subtitle_pp,
     new_file_embed_thumbnail_pp,
     new_file_metadata_pp,
@@ -168,8 +169,14 @@ class Slot:
                 new_file_atom_pp(processor), when="post_process"
             )
         if thumbnail in ("channel", "video"):
+            # The thumbnail of the video, for "channel" only when the channel
+            # has no cover (the video stage removes it otherwise)
             processor.add_post_processor(
                 new_file_embed_thumbnail_pp(processor), when="post_process"
+            )
+        if thumbnail == "channel":
+            processor.add_post_processor(
+                new_file_channel_cover_pp(processor), when="post_process"
             )
         if cookies is not None:
             # Reads the cookies of the browser now, under the processor lock,

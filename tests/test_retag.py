@@ -28,7 +28,6 @@ from vidl.metadata import (
     new_file_metadata_pp,
 )
 from vidl.retag import (
-    Aborted,
     Arguments,
     Change,
     Probe,
@@ -205,6 +204,10 @@ class FakeSource:
             self.upload_requests.append(key)
             if isinstance(value, BaseException):
                 raise value
+            if isinstance(value, tuple):  # an error first, then the list
+                error, ids = cast("tuple[BaseException, list[str]]", value)
+                self.uploads[key] = ids
+                raise error
             return list(cast("list[str]", value))
 
         return EpisodeIndex(load, True, UPLOADS)
@@ -212,6 +215,9 @@ class FakeSource:
     def video(self, video_id: str) -> Mapping[str, object]:
         self.requests.append(video_id)
         value = self.videos[video_id]
+        if isinstance(value, list):  # the answers in turn, the last stays
+            answers = cast("list[object]", value)
+            value = answers.pop(0) if len(answers) > 1 else answers[0]
         if isinstance(value, BaseException):
             raise value
         return cast("Mapping[str, object]", value)
@@ -1108,7 +1114,7 @@ class TestRetagFile(RetagTestCase):
         path = old_file(self.path(), extra={"sdes": ["Old about"]})
         source = FakeSource(
             {ID: youtube_info()},
-            {"UC123": failure("Unable to download webpage: timed out")},
+            {"UC123": failure("HTTP Error 500: Internal Server Error")},
         )
         outcome = self.retagger(source).process(path)
         self.assertEqual(outcome.status, Status.UPDATED)
@@ -1250,7 +1256,7 @@ class TestEpisodes(RetagTestCase):
 
     def test_a_list_that_fails_keeps_the_number_and_tags_the_rest(self):
         path = old_file(self.path(f"{ID}.mp4"))
-        error = failure("Unable to download webpage: timed out")
+        error = failure("HTTP Error 500: Internal Server Error")
         source = FakeSource({ID: youtube_info()}, uploads={"UC123": error})
         outcome = self.retagger(source).process(path)
         self.assertEqual(outcome.status, Status.UPDATED)
@@ -1261,7 +1267,7 @@ class TestEpisodes(RetagTestCase):
 
     def test_a_failed_list_is_not_asked_again_for_the_channel(self):
         self.make(*self.IDS[:3])
-        error = failure("Unable to download webpage: timed out")
+        error = failure("HTTP Error 500: Internal Server Error")
         source = FakeSource(
             {i: youtube_info(i) for i in self.IDS}, uploads={"UC123": error}
         )
@@ -1269,18 +1275,18 @@ class TestEpisodes(RetagTestCase):
         self.assertEqual(summary.counts[Status.UPDATED], 3)
         self.assertEqual(source.upload_requests, ["UC123"])
 
-    def test_a_bot_check_while_listing_stops_the_run(self):
+    def test_a_bot_check_while_listing_waits_and_lists_again(self):
         self.make(*self.IDS[:2])
         error = failure("Sign in to confirm you’re not a bot")
-        source = FakeSource(
-            {i: youtube_info(i) for i in self.IDS}, uploads={"UC123": error}
-        )
+        uploads = {"UC123": (error, list(reversed(self.IDS)))}
+        source = FakeSource({i: youtube_info(i) for i in self.IDS}, uploads=uploads)
         summary = self.retagger(source).run(self.folder)
-        self.assertIn("restricts the requests", summary.aborted or "")
-        self.assertEqual(summary.counts[Status.UPDATED], 0)
-        for video_id in self.IDS[:2]:
+        self.assertEqual(summary.counts[Status.UPDATED], 2)
+        self.assertEqual(source.upload_requests, ["UC123", "UC123"])
+        self.assertIn(Retagger.FIRST_BACKOFF, self.pauses)
+        for number, video_id in enumerate(self.IDS[:2], start=1):
             self.assertEqual(
-                texts(self.path(f"{video_id}.mp4"))["tven"], ("Old title",)
+                texts(self.path(f"{video_id}.mp4"))["tves"], (str(number),)
             )
 
     def test_a_number_counted_over_a_playlist_is_kept(self):
@@ -1883,7 +1889,6 @@ class TestRun(RetagTestCase):
         self.make(f"{ID}.mp4", f"{OTHER}.mp4")
         summary = self.retagger(self.source(ID, OTHER)).run(self.folder)
         self.assertEqual(summary.counts[Status.UPDATED], 2)
-        self.assertIsNone(summary.aborted)
         # Before each request but the first: the channel and its uploads (once
         # for both files), and the second video
         self.assertEqual(self.pauses, [2.5, 2.5, 2.5])
@@ -1980,7 +1985,6 @@ class TestRun(RetagTestCase):
         summary = self.retagger(source).run(self.folder)
         self.assertEqual(summary.counts[Status.UPDATED], 2)
         self.assertEqual(summary.warnings, 1)
-        self.assertIsNone(summary.aborted)
         lines = self.output
         shown = [i for i, line in enumerate(lines) if line.startswith("      warning:")]
         self.assertEqual(len(shown), 1)
@@ -2017,61 +2021,88 @@ class TestRun(RetagTestCase):
         _ = self.retagger(self.source(ID)).run(self.folder)  # now current
         self.assertFalse(any("tven:" in line for line in self.output))
 
-    def test_a_bot_check_stops_the_run_at_once(self):
+    def test_a_bot_check_waits_and_asks_again(self):
         self.make(f"{ID}.mp4", f"{OTHER}.mp4")
+        bot = failure("Sign in to confirm you’re not a bot")
         source = FakeSource(
-            {
-                OTHER: failure("Sign in to confirm you’re not a bot"),
-                ID: youtube_info(ID),
-            }
+            {ID: youtube_info(ID), OTHER: [bot, bot, youtube_info(OTHER)]}
         )
         summary = self.retagger(source).run(self.folder)
-        self.assertIn("restricts the requests", summary.aborted or "")
-        self.assertEqual(source.requests, [OTHER])  # the files are done in order
-        self.assertEqual(texts(self.path(f"{ID}.mp4"))["tven"], ("Old title",))
+        self.assertEqual(summary.counts[Status.UPDATED], 2)
+        self.assertEqual(source.requests, [OTHER, OTHER, OTHER, ID])
+        # 1 minute, then twice that, then the regular interval again
+        self.assertEqual(self.pauses[:2], [60.0, 120.0])
+        self.assertTrue(all(p == 2.5 for p in self.pauses[2:]))
+        self.assertTrue(any("back to the regular pace" in line for line in self.output))
 
-    def test_a_rate_limit_stops_the_run(self):
+    def test_the_pause_is_at_most_ten_minutes(self):
         self.make(f"{ID}.mp4")
-        source = FakeSource({ID: failure("HTTP Error 429: Too Many Requests")})
+        limited = failure("HTTP Error 429: Too Many Requests")
+        source = FakeSource({ID: [limited] * 8 + [youtube_info(ID)]})
         summary = self.retagger(source).run(self.folder)
-        self.assertIn("restricts", summary.aborted or "")
+        self.assertEqual(summary.counts[Status.UPDATED], 1)
+        self.assertEqual(
+            self.pauses[:8], [60.0, 120.0, 240.0, 480.0, 600.0, 600.0, 600.0, 600.0]
+        )
+        self.assertEqual(Retagger.MAX_INTERVAL, 600.0)
 
-    def test_repeated_restrictions_stop_the_run(self):
+    def test_the_time_a_request_took_counts_for_the_longer_pause(self):
+        self.make(f"{ID}.mp4")
+        retag = self
+        limited = failure("HTTP Error 429: Too Many Requests")
+
+        class Slow(FakeSource):
+            def video(self, video_id: str) -> Mapping[str, object]:
+                retag.now += 10.0
+                return super().video(video_id)
+
+        source = Slow({ID: [limited, youtube_info(ID)]})
+        _ = self.retagger(source).run(self.folder)
+        self.assertEqual(self.pauses[0], 50.0)
+
+    def test_a_network_that_is_down_waits_and_asks_again(self):
+        self.make(f"{ID}.mp4")
+        down = failure("Unable to download webpage: timed out")
+        source = FakeSource({ID: [down, down, down, youtube_info(ID)]})
+        summary = self.retagger(source).run(self.folder)
+        self.assertEqual(summary.counts[Status.UPDATED], 1)
+        self.assertEqual(self.pauses[:3], [60.0, 120.0, 240.0])
+        self.assertTrue(any("network" in line for line in self.output))
+
+    def test_unavailable_videos_are_skipped(self):
         ids = [f"vid{n:08}" for n in range(8)]
         self.make(*[f"{i}.mp4" for i in ids])
-        source = FakeSource({i: failure("Video unavailable") for i in ids})
-        summary = self.retagger(source).run(self.folder)
-        self.assertEqual(len(source.requests), Retagger.MAX_RESTRICTED)
-        self.assertIn("in a row", summary.aborted or "")
-        self.assertEqual(summary.counts[Status.SKIPPED], Retagger.MAX_RESTRICTED - 1)
-
-    def test_a_good_answer_resets_the_count_of_restrictions(self):
-        ids = [f"vid{n:08}" for n in range(9)]
-        self.make(*[f"{i}.mp4" for i in ids])
         videos: dict[str, object] = {i: failure("Video unavailable") for i in ids}
-        videos[ids[3]] = youtube_info(ids[3])
         videos[ids[7]] = youtube_info(ids[7])
         source = FakeSource(videos)
         summary = self.retagger(source).run(self.folder)
-        self.assertIsNone(summary.aborted)
-        self.assertEqual(summary.counts[Status.UPDATED], 2)
+        self.assertEqual(source.requests, ids)  # each asked once
+        self.assertEqual(summary.counts[Status.SKIPPED], 7)
+        self.assertEqual(summary.counts[Status.UPDATED], 1)
+        self.assertTrue(all(p == 2.5 for p in self.pauses))  # no longer pause
 
-    def test_deleted_and_private_videos_do_not_stop_the_run(self):
+    def test_deleted_and_private_videos_are_skipped(self):
         ids = [f"vid{n:08}" for n in range(8)]
         self.make(*[f"{i}.mp4" for i in ids])
         source = FakeSource({i: failure("Private video") for i in ids})
         summary = self.retagger(source).run(self.folder)
-        self.assertIsNone(summary.aborted)
         self.assertEqual(summary.counts[Status.SKIPPED], 8)
 
-    def test_a_network_that_is_down_stops_the_run(self):
-        ids = [f"vid{n:08}" for n in range(6)]
-        self.make(*[f"{i}.mp4" for i in ids])
-        error = failure("Unable to download webpage: timed out")
-        source = FakeSource({i: error for i in ids})
-        summary = self.retagger(source).run(self.folder)
-        self.assertEqual(len(source.requests), Retagger.MAX_NETWORK)
-        self.assertIn("network", summary.aborted or "")
+    def test_a_restricted_channel_description_is_asked_again(self):
+        self.make(f"{ID}.mp4")
+        limited = failure("HTTP Error 429: Too Many Requests")
+
+        class Once(FakeSource):
+            def channel_description(self, info: Mapping[str, object]) -> str | None:
+                if not self.channel_requests:
+                    self.channel_requests.append("failed")
+                    raise limited
+                return super().channel_description(info)
+
+        source = Once({ID: youtube_info(ID)})
+        _ = self.retagger(source).run(self.folder)
+        self.assertEqual(source.channel_requests, ["failed", "UC123"])
+        self.assertEqual(texts(self.path())["sdes"], ("About the channel",))
 
     def test_the_limit_counts_files_asked_about(self):
         ids = [f"vid{n:08}" for n in range(5)]
@@ -2093,19 +2124,6 @@ class TestRun(RetagTestCase):
         self.assertEqual(summary.counts[Status.UPDATED], 1)
         self.assertEqual(len(source.requests), 1)
 
-    def test_an_interrupted_run_can_be_repeated(self):
-        ids = [f"vid{n:08}" for n in range(4)]
-        self.make(*[f"{i}.mp4" for i in ids])
-        videos: dict[str, object] = {i: youtube_info(i) for i in ids}
-        videos[ids[2]] = failure("HTTP Error 429: Too Many Requests")
-        first = self.retagger(FakeSource(videos)).run(self.folder)
-        self.assertIsNotNone(first.aborted)
-        second_source = FakeSource({i: youtube_info(i) for i in ids})
-        second = self.retagger(second_source).run(self.folder)
-        self.assertEqual(second.counts[Status.CURRENT], 2)
-        self.assertEqual(second.counts[Status.UPDATED], 2)
-        self.assertEqual(second_source.requests, ids[2:])
-
     def test_a_failing_file_does_not_stop_the_others(self):
         self.make(f"{ID}.mp4", f"{OTHER}.mp4")
         source = FakeSource({ID: RuntimeError("boom"), OTHER: youtube_info(OTHER)})
@@ -2116,12 +2134,6 @@ class TestRun(RetagTestCase):
     def test_an_empty_folder(self):
         summary = self.retagger(FakeSource()).run(self.folder)
         self.assertEqual(sum(summary.counts.values()), 0)
-
-    def test_aborting_raises_from_the_file_only(self):
-        path = old_file(self.path())
-        source = FakeSource({ID: failure("Sign in to confirm you’re not a bot")})
-        with self.assertRaises(Aborted):
-            _ = self.retagger(source).process(path)
 
 
 @needs_ffmpeg
@@ -2479,17 +2491,6 @@ class TestMain(IsolatedTestCase):
         )
         self.assertEqual(status, 1)
         self.assertIn("1 failed", out)
-
-    @needs_ffmpeg
-    def test_a_stopped_run_gives_status_1(self):
-        folder = self.temp_dir()
-        _ = old_file(os.path.join(folder, f"{ID}.mp4"))
-        source = FakeSource({ID: failure("HTTP Error 429: Too Many Requests")})
-        status, _, errors = self.run_main(
-            folder, "--sleep", "0", "--cookies-from-browser", "none", source=source
-        )
-        self.assertEqual(status, 1)
-        self.assertIn("STOPPED", errors)
 
     def test_an_interrupt_is_reported(self):
         folder = self.temp_dir()

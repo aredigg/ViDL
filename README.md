@@ -146,13 +146,16 @@ counted in the summary and do not change the exit status.
   Only the files that are wrong are changed.
 - YouTube is asked slowly: requests start at least `--sleep` seconds (default 3) apart. The time a
   request and the work on a file take counts, so only what is left of the interval is waited. The channel description is fetched once per
-  channel (`--no-channel-description` leaves it out). The run stops when YouTube restricts the
-  requests (bot check, rate limit, five restricted answers in a row) or when the network is down. Cookies
+  channel (`--no-channel-description` leaves it out). The run does not stop by itself: when YouTube
+  restricts the requests (bot check, rate limit) or the network is down, the same request is asked
+  again after a longer pause (1 minute, doubled each time, at most 10 minutes), and once answers come
+  again the pace is the regular one. Unlike the downloads, a video that is unavailable (often removed,
+  or its channel taken down) is skipped and the next file is done. Cookies
   come from `--cookies-from-browser` or `General.cookie_browser` of `--config` (default
   `config.ini` in the current folder, which is only read).
 - Symbolic links, hidden files and files that are no readable mp4 are skipped.
 
-The exit status is 0 when all went well, 1 when a file failed or the run was stopped, 2 for wrong
+The exit status is 0 when all went well, 1 when a file failed, 2 for wrong
 arguments.
 
 ### Exit status

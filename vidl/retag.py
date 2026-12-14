@@ -43,8 +43,12 @@ Speed and safety:
   so an interrupted run can be repeated. --force checks them anyway, and
   --force-small-episodes those whose episode number is below 256 or missing,
   the ones ffmpeg may have cut to one byte.
-- YouTube is asked slowly, and the run stops at once when YouTube restricts
-  the requests (bot check, rate limit), or when the network is down.
+- YouTube is asked slowly, and the run never stops by itself. When YouTube
+  restricts the requests (bot check, rate limit) or the network is down, the
+  same request is asked again after a longer pause (1 minute, doubled each
+  time, at most 10 minutes); once an answer comes the pause is the regular one
+  again. A video that is unavailable (often removed, or its channel taken
+  down) is skipped, and the next file is done.
 """
 
 import argparse
@@ -61,7 +65,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import ClassVar, Protocol, cast
+from typing import ClassVar, Protocol, TypeVar, cast
 
 from mutagen import MutagenError
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
@@ -549,14 +553,22 @@ class Outcome:
 @dataclass
 class Summary:
     counts: Counter[Status] = field(default_factory=lambda: Counter[Status]())
-    aborted: str | None = None
     limited: bool = False
     warnings: int = 0  # the files with a warning
 
 
-class Aborted(Exception):
-    """The run is stopped, YouTube is restricting the requests or the network
-    is down, going on would only make it worse."""
+_T = TypeVar("_T")
+
+
+def backs_off(error: Error) -> bool:
+    """Whether the error is about the requests, not the video: YouTube
+    restricts them (bot check, rate limit) or the network is down. The request
+    is asked again after a longer pause."""
+    return error.category in (
+        Error.Category.BOT_CHECK,
+        Error.Category.RATE_LIMITED,
+        Error.Category.NETWORK,
+    )
 
 
 class _Skip(Exception):
@@ -581,10 +593,10 @@ def find_videos(folder: str, recursive: bool = True) -> list[str]:
 class Retagger:
     """Gives existing files the tags of new downloads, see the module text."""
 
-    # Consecutive answers of "restricted" (e.g. Video unavailable), or errors
-    # of the network, after which the run stops
-    MAX_RESTRICTED: ClassVar[int] = 5
-    MAX_NETWORK: ClassVar[int] = 3
+    # The pause between requests while YouTube restricts them or the network
+    # is down: the first, doubled after each failed request, up to the most
+    FIRST_BACKOFF: ClassVar[float] = 60.0
+    MAX_INTERVAL: ClassVar[float] = 600.0
 
     def __init__(
         self,
@@ -619,12 +631,11 @@ class Retagger:
         self.__pause = pause
         self.__clock = clock
         self.__last_request: float | None = None  # when the last one started
+        self.__interval = sleep  # longer while YouTube restricts the requests
         self.__write = write
         self.__copy = copy
         self.__requests = 0  # the requests made so far
         self.__fetched = 0  # the files YouTube was asked about
-        self.__restricted = 0
-        self.__network = 0
         self.__channels: dict[str, str | None] = {}
         self.__indexes: dict[str, EpisodeIndex | None] = {}
         self.__listed: set[str] = set()
@@ -633,11 +644,7 @@ class Retagger:
         paths = find_videos(folder, recursive)
         summary = Summary()
         for number, path in enumerate(paths, start=1):
-            try:
-                outcome = self.process(path)
-            except Aborted as e:
-                summary.aborted = str(e)
-                break
+            outcome = self.process(path)
             summary.counts[outcome.status] += 1
             summary.warnings += 1 if outcome.warnings else 0
             self.__report(number, len(paths), folder, outcome)
@@ -647,13 +654,11 @@ class Retagger:
         return summary
 
     def process(self, path: str) -> Outcome:
-        """Retags one file. Never raises, except Aborted."""
+        """Retags one file. Never raises."""
         try:
             return self.__process(path)
         except _Skip as e:
             return Outcome(path, Status.SKIPPED, str(e))
-        except Aborted:
-            raise
         except Exception as e:  # noqa: BLE001 - a file must not stop the run
             return Outcome(path, Status.FAILED, f"{type(e).__name__}: {e}")
 
@@ -724,14 +729,12 @@ class Retagger:
         different: tuple[Mapping[str, object], str] | None = None
         self.__fetched += 1
         for video_id in ids:
-            self.__throttle()
             try:
-                info = self.__source.video(video_id)
+                info = self.__ask(lambda v=video_id: self.__source.video(v))
             except SourceError as e:
-                self.__note(e.error)
+                # Unavailable, removed, private ...: the file is skipped
                 problems.append(f"{video_id}: {e.error.summary}")
                 continue
-            self.__restricted = self.__network = 0
             if info.get("id") != video_id:
                 problems.append(f"{video_id}: YouTube answered with another video")
                 continue
@@ -751,41 +754,55 @@ class Retagger:
             return different[0], (different[1],)
         raise _Skip("; ".join(problems))
 
+    def __ask(
+        self, request: Callable[[], _T], again: Callable[[], None] | None = None
+    ) -> _T:
+        """Asks YouTube, slowly. When YouTube restricts the requests or the
+        network is down (see backs_off) the run does not stop: the request is
+        asked again after a longer pause, FIRST_BACKOFF doubled each time up to
+        MAX_INTERVAL. An answer brings the regular interval back. `again` is
+        called before a request is repeated. Other errors are raised."""
+        while True:
+            self.__throttle()
+            try:
+                result = request()
+            except SourceError as e:
+                if not backs_off(e.error):
+                    raise
+                self.__interval = min(
+                    Retagger.MAX_INTERVAL,
+                    max(Retagger.FIRST_BACKOFF, 2 * self.__interval),
+                )
+                reason = (
+                    "the network seems to be down"
+                    if e.error.category is Error.Category.NETWORK
+                    else "YouTube restricts the requests"
+                )
+                self.__write(
+                    f"      {reason} ({e.error.summary}), asking again in "
+                    + f"{_clock(self.__interval)}"
+                )
+                if again is not None:
+                    again()
+                continue
+            if self.__interval != self.__sleep:
+                self.__interval = self.__sleep
+                self.__write("      YouTube answers again, back to the regular pace")
+            return result
+
     # YouTube is asked slowly: the requests start at least `sleep` seconds
-    # apart. The time the request and the work on the file took counts, so
+    # apart (longer while it restricts them). The time the request and the work on the file took counts, so
     # the pause is only what is left of the interval (never more than it, also
     # when the clock stood still or went back, e.g. in a sleeping computer)
     def __throttle(self) -> None:
         now = self.__clock()
         if self.__last_request is not None:
-            wait = self.__sleep - (now - self.__last_request)
+            wait = self.__interval - (now - self.__last_request)
             if wait > 0:
-                self.__pause(min(wait, self.__sleep))
+                self.__pause(min(wait, self.__interval))
                 now = self.__clock()
         self.__last_request = now
         self.__requests += 1
-
-    def __note(self, error: Error) -> None:
-        if error.category in (Error.Category.BOT_CHECK, Error.Category.RATE_LIMITED):
-            raise Aborted(
-                f"YouTube restricts the requests ({error.summary}), try again later, "
-                + "or with --cookies-from-browser"
-            )
-        if error.restriction:
-            self.__restricted += 1
-            self.__network = 0
-            if self.__restricted >= Retagger.MAX_RESTRICTED:
-                raise Aborted(
-                    f"{self.__restricted} requests in a row were restricted "
-                    + f"({error.summary}), YouTube may be blocking, try again later"
-                )
-        elif error.category is Error.Category.NETWORK:
-            self.__network += 1
-            self.__restricted = 0
-            if self.__network >= Retagger.MAX_NETWORK:
-                raise Aborted(f"the network seems to be down ({error.summary})")
-        else:
-            self.__restricted = self.__network = 0
 
     def __episode(
         self, info: Mapping[str, object], tags: Mapping[str, object]
@@ -811,13 +828,23 @@ class Retagger:
         first = channel not in self.__listed
         if first:
             self.__listed.add(channel)
-            self.__throttle()
             self.__write(f"      listing the uploads of the channel {channel} ...")
+
+        def renew() -> None:  # a failed index stays failed, a new one is asked
+            self.__indexes[channel] = self.__source.episodes(info)
+
+        def listed() -> int | None:
+            current = self.__indexes[channel]
+            return current.number(video_id) if current is not None else None
+
         try:
-            number = index.number(video_id)
+            # Only the first file of a channel makes the request
+            number = self.__ask(listed, renew) if first else listed()
         except SourceError as e:
-            self.__note(e.error)
             self.__write(f"      the uploads could not be listed ({e.error.summary})")
+            return keep
+        index = self.__indexes[channel]
+        if index is None:
             return keep
         if first and index.size is not None:
             self.__write(f"      {index.size} videos")
@@ -834,12 +861,12 @@ class Retagger:
         if not isinstance(key, str) or not key:
             return existing
         if key not in self.__channels:
-            self.__throttle()
             try:
-                self.__channels[key] = self.__source.channel_description(info)
-            except SourceError as e:
+                self.__channels[key] = self.__ask(
+                    lambda: self.__source.channel_description(info)
+                )
+            except SourceError:
                 self.__channels[key] = None
-                self.__note(e.error)
         return self.__channels[key] or existing
 
     def __rewrite(
@@ -1133,7 +1160,7 @@ def main(
     source: Callable[[str | None], Source] | None = None,
 ) -> int:
     """The command line, returns the exit status: 0 when all went well, 1 when
-    a file failed or the run was stopped, 2 for wrong arguments, 130 when it was
+    a file failed, 2 for wrong arguments, 130 when it was
     interrupted."""
     arguments = parser().parse_args(argv, namespace=Arguments())
     if not os.path.isdir(arguments.folder):
@@ -1182,9 +1209,6 @@ def main(
     print("Done: " + (", ".join(parts) if parts else "no mp4 or m4v files found"))
     if summary.limited:
         print("Stopped at the limit, more files were left")
-    if summary.aborted is not None:
-        print(f"STOPPED: {summary.aborted}", file=sys.stderr)
-        return 1
     return 1 if summary.counts[Status.FAILED] else 0
 
 

@@ -383,7 +383,7 @@ class Channel:
                     # Not completed, so it is neither a download nor an error
                     return False
             else:
-                self.__debug(str(info))
+                #self.__debug(str(info))
                 format = Item.enumerate_best_format(info)
                 self.__debug(str(format))
                 # The video could be extracted, so this slot is not restricted

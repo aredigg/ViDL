@@ -1320,6 +1320,39 @@ class TestEpisodes(RetagTestCase):
                 texts(self.path(f"{video_id}.mp4"))["tves"], (str(number),)
             )
 
+    def incomplete(self) -> SourceError:
+        return SourceError(
+            Error("100 of 1998 videos were listed, Incomplete data received"),
+            incomplete=True,
+        )
+
+    def test_an_incomplete_list_is_asked_again(self):
+        self.make(*self.IDS[:2])
+        uploads = {"UC123": (self.incomplete(), list(reversed(self.IDS)))}
+        source = FakeSource({i: youtube_info(i) for i in self.IDS}, uploads=uploads)
+        summary = self.retagger(source).run(self.folder)
+        self.assertEqual(summary.counts[Status.UPDATED], 2)
+        self.assertEqual(source.upload_requests, ["UC123", "UC123"])
+        self.assertIn(Retagger.FIRST_BACKOFF, self.pauses)
+        self.assertTrue(any("answer was incomplete" in line for line in self.output))
+        for number, video_id in enumerate(self.IDS[:2], start=1):
+            self.assertEqual(
+                texts(self.path(f"{video_id}.mp4"))["tves"], (str(number),)
+            )
+
+    def test_a_list_that_stays_incomplete_is_given_up(self):
+        self.make(*self.IDS[:2])
+        uploads = {"UC123": self.incomplete()}
+        source = FakeSource({i: youtube_info(i) for i in self.IDS}, uploads=uploads)
+        summary = self.retagger(source).run(self.folder)
+        # The files are tagged without a number, the next run counts them
+        self.assertEqual(summary.counts[Status.UPDATED], 2)
+        self.assertEqual(len(source.upload_requests), 1 + Retagger.INCOMPLETE_RETRIES)
+        self.assertTrue(any("could not be listed" in line for line in self.output))
+        for video_id in self.IDS[:2]:
+            after = texts(self.path(f"{video_id}.mp4"))
+            self.assertNotIn(PREFIX + "EPISODE_ORDER", after)
+
     def test_a_number_counted_over_a_playlist_is_kept(self):
         path = old_file(
             self.path(f"{self.IDS[0]}.mp4"),
@@ -2506,6 +2539,42 @@ class TestYoutubeSource(unittest.TestCase):
         self.assertTrue(settings["quiet"])
         self.assertNotIn("cookiesfrombrowser", settings)
         self.assertTrue(settings["ignore_no_formats_error"])
+
+    def uploads(self, count: int, ids: Sequence[str], warnings: Sequence[str] = ()):
+        info = {
+            "_type": "playlist",
+            "playlist_count": count,
+            "entries": iter([{"id": i} for i in ids]),
+        }
+        source, ydl, _ = self.source(info, warnings=warnings)
+        index = source.episodes({"channel_id": "UC" + "a" * 22})
+        assert index is not None
+        return index, ydl
+
+    def test_the_uploads_are_listed(self):
+        index, ydl = self.uploads(3, ["c", "b", "a"])
+        self.assertEqual(index.number("a"), 1)
+        self.assertEqual(index.number("c"), 3)
+        ((url, _),) = ydl.calls
+        self.assertEqual(url, "https://www.youtube.com/playlist?list=UU" + "a" * 22)
+
+    def test_an_incomplete_list_is_an_incomplete_answer(self):
+        index, _ = self.uploads(
+            1998, ["c", "b"], warnings=["[youtube:tab] Incomplete data received"]
+        )
+        with self.assertRaises(SourceError) as caught:
+            _ = index.number("a")
+        self.assertTrue(caught.exception.incomplete)
+        self.assertIn("2 of 1998 videos were listed", caught.exception.error.raw)
+        self.assertIn("Incomplete data received", caught.exception.error.raw)
+
+    def test_other_listing_errors_are_not_incomplete(self):
+        source, _, _ = self.source(failure("HTTP Error 500: Internal Server Error"))
+        index = source.episodes({"channel_id": "UC" + "a" * 22})
+        assert index is not None
+        with self.assertRaises(SourceError) as caught:
+            _ = index.number("a")
+        self.assertFalse(caught.exception.incomplete)
 
     def test_an_age_restricted_video_gives_its_metadata(self):
         info = {"id": ID, "title": "T", "age_limit": 18, "formats": []}

@@ -129,8 +129,10 @@ counted in the summary and do not change the exit status.
 - The episode number (`tves`) is the position of the video among all the uploads of its channel,
   see below: the first video of the channel is 1. The list of the uploads is fetched once for each
   channel (about one request per 100 videos), and `EPISODE_ORDER` is written to say how the number
-  was counted. When the list cannot be fetched, or the video is not in it (e.g. for members only),
-  the number in the file is kept. A number that was counted over a playlist is kept as well.
+  was counted. YouTube sometimes stops a long list early (an empty page, often while it throttles);
+  such an incomplete list is fetched again, with the pauses below, up to 4 times. When the list
+  cannot be fetched, or the video is not in it (e.g. for members only), the number in the file is
+  kept, and as the file then has no `EPISODE_ORDER`, the next run counts it. A number that was counted over a playlist is kept as well.
 - The season (`tvsn`) is set as for a new download: 1, unless YouTube gives the video a season of
   its own. A season in the file is replaced, also in files that otherwise have the new format.
 - A file without a cover gets the channel cover, as new downloads do: the channel avatar (the

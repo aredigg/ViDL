@@ -33,7 +33,7 @@ Speed and safety:
 - Only the tags of new downloads are written. The episode number is that of the
   video in the uploads of its channel (the first video is 1, see
   vidl/episodes.py), counted from the list of the channel, which is fetched
-  once for each channel. The season is 1 unless YouTube gives the video one,
+  once for each channel (again, a few times, when YouTube stops it early). The season is 1 unless YouTube gives the video one,
   as for a download, so the one in the file is replaced. The grouping cannot
   be derived from a single video, so the one in the file is kept, as is the
   resolution class (hdvd) if the height cannot be read. Tags are only removed when new
@@ -85,6 +85,7 @@ from .episodes import (
     PLAYLIST,
     UPLOADS,
     EpisodeIndex,
+    IncompleteList,
     complete_ids,
     uploads_url,
 )
@@ -461,11 +462,14 @@ class ChannelInfo:
 
 
 class SourceError(Exception):
-    """YouTube had no usable answer, error says why."""
+    """YouTube had no usable answer, error says why. `incomplete` when the
+    answer stopped short (a list with fewer videos than YouTube says it has),
+    which YouTube does when it throttles: it is asked again, a few times."""
 
-    def __init__(self, error: Error) -> None:
+    def __init__(self, error: Error, incomplete: bool = False) -> None:
         super().__init__(error.summary)
         self.error: Error = error
+        self.incomplete: bool = incomplete
 
 
 class Source(Protocol):
@@ -588,12 +592,18 @@ class YoutubeSource:
             return None
         return EpisodeIndex(lambda: self.__uploads(url), True, UPLOADS)
 
-    # The ids of the uploads, newest first
+    # The ids of the uploads, newest first. The entries are loaded page by
+    # page while they are read; when YouTube sends an empty page, yt-dlp only
+    # warns ("Incomplete data received") and the list ends early
     def __uploads(self, url: str) -> list[str]:
+        self.__log.warnings.clear()
         info = self.__extract(url, [])
         try:
-            # The entries are loaded page by page, while they are read
             return complete_ids(info)
+        except IncompleteList as e:
+            warnings = [w for w in self.__log.warnings if w.strip()]
+            text = f"{e}, {warnings[-1]}" if warnings else str(e)
+            raise SourceError(Error(text), incomplete=True) from e
         except Exception as e:
             raise SourceError(Error.from_exception(e)) from e
 
@@ -673,6 +683,9 @@ class Retagger:
     # is down: the first, doubled after each failed request, up to the most
     FIRST_BACKOFF: ClassVar[float] = 60.0
     MAX_INTERVAL: ClassVar[float] = 600.0
+    # How often an incomplete answer is asked again (with the pauses above)
+    # before it is given up: a list may also never add up
+    INCOMPLETE_RETRIES: ClassVar[int] = 4
 
     def __init__(
         self,
@@ -847,20 +860,26 @@ class Retagger:
         network is down (see backs_off) the run does not stop: the request is
         asked again after a longer pause, FIRST_BACKOFF doubled each time up to
         MAX_INTERVAL. An answer brings the regular interval back. `again` is
-        called before a request is repeated. Other errors are raised."""
+        called before a request is repeated. An incomplete answer is asked
+        again the same way, INCOMPLETE_RETRIES times. Other errors are raised."""
+        incomplete = 0
         while True:
             self.__throttle()
             try:
                 result = request()
             except SourceError as e:
-                if not backs_off(e.error):
+                if e.incomplete and incomplete < Retagger.INCOMPLETE_RETRIES:
+                    incomplete += 1
+                elif not backs_off(e.error):
                     raise
                 self.__interval = min(
                     Retagger.MAX_INTERVAL,
                     max(Retagger.FIRST_BACKOFF, 2 * self.__interval),
                 )
                 reason = (
-                    "the network seems to be down"
+                    "the answer was incomplete"
+                    if e.incomplete
+                    else "the network seems to be down"
                     if e.error.category is Error.Category.NETWORK
                     else "YouTube restricts the requests"
                 )

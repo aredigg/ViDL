@@ -91,8 +91,8 @@ The network status is a symbol, and not shown when `General.network_check` is of
 Errors are shown in a short form in the panels and in the channels file, e.g.
 `abc123: Private video` or `Rate limited`. The full yt-dlp message is written to the debug log.
 
-Some errors indicate a temporary block by the site: bot checks, rate limits and
-`Video unavailable`. As a single `Video unavailable` may also just be a deleted video, all slots are
+Some errors indicate a temporary block by the site: bot checks, rate limits,
+`Video unavailable`, and YouTube offering a video only over HLS (see below). As a single `Video unavailable` may also just be a deleted video, all slots are
 suspended for 6 hours only when enough slots report such errors within 15 minutes of each other: one
 slot when only one is running, otherwise at least half of them and never fewer than two (2 slots:
 both, 3 or 4 slots: 2, 5 or 6 slots: 3). Downloads that are running complete first. Below the
@@ -287,7 +287,8 @@ episode number.
 Just before a download starts, when yt-dlp has chosen the formats, ViDL checks:
 
 - On YouTube, a download that would use HLS (m3u8) is refused, the quality is poor. The video is not
-  recorded in the archive and is tried again later.
+  recorded in the archive and is tried again later. As YouTube does this when it throttles, it
+  counts towards the suspension like `Video unavailable`, see Errors and suspension.
 - The size against `maximum_size`.
 - That the temporary directory can hold the download and the work on it: about twice the size,
   plus 5% and 256 MB, as the parts and the merged file exist together, and the metadata step makes

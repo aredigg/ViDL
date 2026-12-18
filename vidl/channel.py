@@ -37,7 +37,7 @@ from .metadata import (
     MetadataPostProcessor,
     channel_thumbnail,
 )
-from .preflight import Preflight, PreflightError, PreflightInterrupted
+from .preflight import Preflight, PreflightError, PreflightInterrupted, PreflightReason
 from .shared import Shared
 from .util import Util
 
@@ -651,7 +651,8 @@ class Channel:
 
     # The download was refused before it started, see vidl/preflight.py. Like
     # a vertical video, a video that is too large is recorded in the archive,
-    # so it is not looked at again. The others are tried again later.
+    # so it is not looked at again. The others are tried again later. HLS only
+    # counts as a restriction towards the global suspension.
     def __refuse(
         self,
         processor: YoutubeDL,
@@ -665,6 +666,9 @@ class Channel:
         self.__debug(f"Refused ({error.reason.name}): {error.message}")
         self.__report_status(queue, error.message)
         self.__discard_temporary(processor, info)
+        # YouTube offering only HLS is a sign of throttling, like a bot check
+        if error.reason is PreflightReason.HLS_ONLY:
+            self.__restricted(error.message)
 
     # yt-dlp has written subtitles and thumbnails to the temporary directory by
     # the time the download is refused, they are of no use anymore. Only files
@@ -713,18 +717,16 @@ class Channel:
         if self.__shared is not None and error.category is Error.Category.NETWORK:
             self.__shared.network_error()
         if error.restriction:
-            self.__restricted(error)
+            self.__restricted(error.display)
 
     # A restriction may be a temporary ban, or just a deleted video. Only when
     # enough slots are restricted all of them suspend, which is waited for
     # before the next extraction. Otherwise this slot pauses briefly.
-    def __restricted(self, error: Error):
+    def __restricted(self, reason: str):
         if (
             self.__shared is not None
             and self.__slot_index is not None
-            and self.__shared.suspension.report_restriction(
-                self.__slot_index, error.display
-            )
+            and self.__shared.suspension.report_restriction(self.__slot_index, reason)
         ):
             return
         _ = self.__sleep(Channel.RESTRICTION_PAUSE)

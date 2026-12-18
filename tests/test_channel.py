@@ -808,6 +808,51 @@ class TestSuspension(ChannelTestCase):
         self.assertEqual(shared.suspension.restricted_slots(), 0)
         self.assertEqual(self.recorder.sleeps, [])
 
+    def hls_only(self, shared: Shared, slot: int = 0) -> Channel:
+        processor = FakeProcessor({"https://c": video("vid", NOW, channel="C")})
+
+        def refuse(_: str) -> None:
+            raise PreflightError(
+                PreflightReason.HLS_ONLY, "HLS only, poor quality", retry=True
+            )
+
+        processor.on_download = refuse
+        channel, _ = self.run_channel(processor, shared=shared, slot=slot)
+        return channel
+
+    def test_hls_only_starts_the_suspension(self):
+        shared = self.shared(1)
+        channel = self.hls_only(shared)
+        self.assertTrue(shared.suspension.active())
+        self.assertEqual(channel.get_last_error(), "HLS only, poor quality")
+        self.assertEqual(self.recorder.sleeps, [])
+
+    def test_hls_only_in_both_slots_starts_the_suspension(self):
+        shared = self.shared(2)
+        _ = self.hls_only(shared, slot=0)
+        self.assertFalse(shared.suspension.active())
+        self.assertEqual(self.recorder.sleeps, [Channel.RESTRICTION_PAUSE])
+        _ = self.hls_only(shared, slot=1)
+        self.assertTrue(shared.suspension.active())
+
+    def test_other_refusals_are_no_restriction(self):
+        shared = self.shared(1)
+        for reason, archive in (
+            (PreflightReason.TOO_LARGE, True),
+            (PreflightReason.NO_SPACE, False),
+        ):
+            processor = FakeProcessor({"https://c": video("vid", NOW, channel="C")})
+
+            def refuse(
+                _: str, reason: PreflightReason = reason, archive: bool = archive
+            ) -> None:
+                raise PreflightError(reason, "refused", archive=archive)
+
+            processor.on_download = refuse
+            _ = self.run_channel(processor, shared=shared)
+        self.assertFalse(shared.suspension.active())
+        self.assertEqual(shared.suspension.restricted_slots(), 0)
+
     def test_an_extracted_video_clears_the_slot(self):
         shared = self.shared(2)
         self.run_channel(FakeProcessor({"https://c": unavailable()}), shared=shared)
@@ -1401,6 +1446,7 @@ class TestPreflight(ChannelTestCase):
         self.assertEqual(channel.row()[2], 100)  # no download is recorded
         self.assertEqual(self.preflight.finished, 1)
 
+    @mock.patch.object(Channel, "RESTRICTION_PAUSE", 0)
     def test_other_refusals_are_not_archived(self):
         for reason, text in (
             (PreflightReason.HLS_ONLY, "HLS only, poor quality"),
@@ -1415,7 +1461,7 @@ class TestPreflight(ChannelTestCase):
 
     def test_a_refusal_needs_no_pause_afterwards(self):
         Config.settings["Download"]["sleep_interval"] = 30
-        error = PreflightError(PreflightReason.HLS_ONLY, "HLS only, poor quality")
+        error = PreflightError(PreflightReason.NO_SPACE, "No space in temp")
         started = time.monotonic()
         self.refuse(error)
         self.assertLess(time.monotonic() - started, 5)
@@ -1460,7 +1506,7 @@ class TestPreflight(ChannelTestCase):
         other = self.write("Chan", "2024-01", "other.en.vtt")
         longer = self.write("Chan", "2024-01", "vid2.jpg")
         elsewhere = self.write("Other", "vid.jpg")
-        error = PreflightError(PreflightReason.HLS_ONLY, "HLS only, poor quality")
+        error = PreflightError(PreflightReason.NO_SPACE, "No space in temp")
         self.refuse(error)
         self.assertFalse(os.path.exists(subtitle))
         self.assertFalse(os.path.exists(thumbnail))
@@ -1482,7 +1528,7 @@ class TestPreflight(ChannelTestCase):
         processor = TempProcessor(outside, {"https://c": video("vid")})
         processor.prepare_filename = lambda info, dir_type="": path  # type: ignore[method-assign]
         processor.on_download = lambda _: (_ for _ in ()).throw(
-            PreflightError(PreflightReason.HLS_ONLY, "HLS only, poor quality")
+            PreflightError(PreflightReason.NO_SPACE, "No space in temp")
         )
         channel = Channel("https://c", None, None, None, None)
         channel.set_halt_event(self.halt)
@@ -1497,7 +1543,7 @@ class TestPreflight(ChannelTestCase):
             self.temp, "vid.NA"
         )
         processor.on_download = lambda _: (_ for _ in ()).throw(
-            PreflightError(PreflightReason.HLS_ONLY, "HLS only, poor quality")
+            PreflightError(PreflightReason.NO_SPACE, "No space in temp")
         )
         channel = Channel("https://c", None, None, None, None)
         channel.set_halt_event(self.halt)

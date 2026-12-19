@@ -104,6 +104,12 @@ class StatusMessage(SlotMessage):
 class InfoMessage(StatusMessage): ...
 
 
+# A download that waits before it starts, e.g. for a large download in
+# another slot. The panel shows it until the download starts
+@dataclass
+class WaitMessage(StatusMessage): ...
+
+
 @dataclass
 class WarningMessage(StatusMessage): ...
 

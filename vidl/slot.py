@@ -15,7 +15,7 @@ from .debug import Debug
 from .error import Error
 from .hook import DownloadCancelled, Hook
 from .logger import Logger
-from .message import ErrorMessage, InfoMessage, InitMessage, Message
+from .message import ErrorMessage, InitMessage, Message, WaitMessage
 from .metadata import (
     MetadataPostProcessor,
     new_file_atom_pp,
@@ -200,10 +200,11 @@ class Slot:
             notify=self.__notify,
         )
 
-    # Shown in the panel while the download waits, e.g. for a large download
+    # Shown in the panel while the download waits, e.g. for a large download,
+    # until it starts
     def __notify(self, text: str) -> None:
         self.__view_queue.put(
-            InfoMessage(
+            WaitMessage(
                 index=self.__index,
                 provider=Message.Provider.CHANNEL,
                 target="Waiting",

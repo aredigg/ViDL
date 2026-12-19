@@ -25,6 +25,7 @@ from .message import (
     RedrawMessage,
     SleepMessage,
     SystemStatusMessage,
+    WaitMessage,
     WarningMessage,
 )
 from .terminal import Terminal
@@ -311,6 +312,20 @@ class ViewController:
             view.set_status(
                 status=View.Status(
                     View.Status.State.PROCESS,
+                    provider=message.target,
+                    message=message.message,
+                )
+            )
+
+    # A download state, so that its progress replaces it when it starts
+    @__dispatch_message.register
+    def _(self, message: WaitMessage):
+        if message.index in self.__views:
+            view = self.__views[message.index]
+            view.set_timer(0)
+            view.set_status(
+                status=View.Status(
+                    View.Status.State.DOWNLOAD_WAIT,
                     provider=message.target,
                     message=message.message,
                 )

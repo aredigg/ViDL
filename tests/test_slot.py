@@ -13,7 +13,7 @@ from vidl.config import Config
 from vidl.cookies import CookieWatch
 from vidl.hook import DownloadCancelled
 from vidl.logger import Logger
-from vidl.message import ErrorMessage, InfoMessage, InitMessage, Message
+from vidl.message import ErrorMessage, InitMessage, Message, WaitMessage
 from vidl.metadata import (
     MetadataPostProcessor,
     NewFileAtomPP,
@@ -361,7 +361,7 @@ class TestSlot(IsolatedTestCase):
         drain(self.queue)
         preflight = self.preflight()
         private(preflight, Preflight, "notify")("Waiting for disk space")
-        (message,) = [m for m in drain(self.queue) if isinstance(m, InfoMessage)]
+        (message,) = [m for m in drain(self.queue) if isinstance(m, WaitMessage)]
         self.assertEqual(message.index, 2)
         self.assertEqual(message.message, "Waiting for disk space")
 

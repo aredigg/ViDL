@@ -27,6 +27,7 @@ from vidl.message import (
     RedrawMessage,
     SleepMessage,
     SystemStatusMessage,
+    WaitMessage,
     WarningMessage,
 )
 from vidl.monitor import SystemStatus
@@ -150,6 +151,22 @@ class TestDispatch(ControllerTestCase):
         self.dispatch(ProgressMessage(index=0, provider=HOOK, progress=progress))
         self.assertEqual(self.state(), State.DOWNLOAD)
         self.assertEqual(self.view.timer(), "00′00″")
+
+    def test_a_wait_before_the_download_ends_when_it_starts(self):
+        # E.g. for a large download in another slot: the panel must not keep
+        # showing the wait while the download runs
+        text = "Waiting for the other downloads to finish"
+        self.dispatch(
+            WaitMessage(index=0, provider=CHANNEL, target="Waiting", message=text)
+        )
+        status = self.view.get_status()
+        self.assertEqual(
+            (status.state, status.provider, status.message),
+            (State.DOWNLOAD_WAIT, "Waiting", text),
+        )
+        progress = Item.Progress(status="downloading", process="Progress")
+        self.dispatch(ProgressMessage(index=0, provider=HOOK, progress=progress))
+        self.assertEqual(self.view.get_status(), View.Status(State.DOWNLOAD))
 
     def test_postprocessing_states(self):
         started = Item.Progress(status="started", process="Merger")
